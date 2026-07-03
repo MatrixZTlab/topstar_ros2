@@ -151,10 +151,66 @@ ros2 run topstar_ros2_example h1_send_velocity
 | `/h1/lowcmd` | `topstar_hg/LowCmd` | 订阅 | 上半身 18 关节位置命令 |
 | `/h1/base_cmd` | `geometry_msgs/Twist` | 订阅 | 底盘速度命令（`vx`、`vy`、`omega`） |
 | `/h1/lowstate` | `topstar_hg/LowState` | 发布 | 关节 + IMU 状态 |
+| `/gpio/state` | `topstar_hg/GpioState` | 发布 | DI[16] + DO[16] 回读，与 `/lowstate` 同频 |
 | `/api/arm/request` | `topstar_api/Request` | 订阅 | 机械臂 API 请求 |
 | `/api/arm/response` | `topstar_api/Response` | 发布 | 机械臂 API 响应 |
 
 可通过启动参数调整状态发布频率：`state_hz:=100`。
+
+### H1 GPIO（数字量 I/O）
+
+DI/DO 以统一的 16 通道逻辑编号对外暴露，底层拆分到两台 xapi 机械臂控制器，
+硬件映射对 ROS2 调用方不可见：
+
+| 逻辑地址 | 硬件 | 本地地址 |
+|---|---|---|
+| 0–7 | robot1（左臂） | 0–7 |
+| 8–15 | robot0（右臂） | 0–7 |
+
+**`SetDO` 服务**（`/gpio/set_do`，`topstar_hg/srv/SetDO`）：
+
+```
+uint8 addr    # 逻辑地址 0-15（0-7 左臂，8-15 右臂）
+bool state
+---
+bool success
+string message
+```
+
+服务会**阻塞等待 DO 回读确认到达目标状态**（实机典型延迟约 0.1 s，超时 0.5 s）。
+`success=True` 表示输出已实际置位并经回读验证，而不仅是命令已入队 —— 这等效于
+xapi 的 `wait_set_do_done()`，但不会阻塞 50 Hz 伺服控制循环。超时则返回
+`success=False` 并附带诊断信息。该服务运行在独立回调组（多线程执行器）中，
+等待期间不影响 `/lowstate` 发布和命令订阅。
+
+**`GpioState` 消息**（`/gpio/state`）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `di` | `bool[16]` | 数字输入回读，逻辑地址 0–15 |
+| `do_state` | `bool[16]` | 数字输出回读，逻辑地址 0–15 |
+| `tick` | `uint32` | 单调递增发布计数 |
+
+**命令行示例**（需节点已运行）：
+
+```bash
+# 置位 / 复位 DO3
+ros2 service call /gpio/set_do topstar_hg/srv/SetDO "{addr: 3, state: true}"
+ros2 service call /gpio/set_do topstar_hg/srv/SetDO "{addr: 3, state: false}"
+
+# 观察 DI/DO 回读
+ros2 topic echo /gpio/state
+```
+
+**功能测试：**
+
+```bash
+# Mock 后端测试，无需 ROS2
+python3 ~/topstar_ros2/example/test_h1_gpio.py --dry-run
+
+# 针对运行中节点的在线测试（/gpio/set_do + /gpio/state）
+python3 ~/topstar_ros2/example/test_h1_gpio.py
+```
 
 ### H1 后端
 

@@ -19,8 +19,8 @@ topstar_ros2/
 ├── cyclonedds_ws/          # ROS2 interface packages (shared by both robots)
 │   └── src/topstar/
 │       ├── topstar_hg/     # Low-level robot message + service definitions
-│       │   ├── msg/        # LowCmd, LowState, GripperCmd, GripperState, …
-│       │   └── srv/        # GetArmFK, GetArmIK
+│       │   ├── msg/        # LowCmd, LowState, GripperCmd, GripperState, GpioState, …
+│       │   └── srv/        # GetArmFK, GetArmIK, SetDO
 │       └── topstar_api/    # API request/response message definitions
 ├── example/
 │   ├── src/                # topstar_ros2_example (H1 Python nodes + mujoco_ros2_bridge)
@@ -239,6 +239,7 @@ ros2 run topstar_ros2_example h1_send_velocity
 | `/hand/left/cmd` | `topstar_hg/GripperCmd` | subscribed | Left gripper position command |
 | `/hand/right/state` | `topstar_hg/GripperState` | published | Right gripper position + effort + status |
 | `/hand/left/state` | `topstar_hg/GripperState` | published | Left gripper position + effort + status |
+| `/gpio/state` | `topstar_hg/GpioState` | published | DI[16] + DO[16] readback, same rate as `/lowstate` |
 | `/api/arm/request` | `topstar_api/Request` | subscribed | Arm API requests |
 | `/api/arm/response` | `topstar_api/Response` | published | Arm API responses |
 
@@ -250,6 +251,7 @@ State publication rate can be overridden at launch: `state_hz:=100`.
 |---|---|---|
 | `/get_arm_fk` | `topstar_hg/GetArmFK` | Forward kinematics — joint angles → EE pose |
 | `/get_arm_ik` | `topstar_hg/GetArmIK` | Inverse kinematics — EE pose → joint angles |
+| `/gpio/set_do` | `topstar_hg/SetDO` | Set one digital output; blocks until readback confirms (see [H1 GPIO](#h1-gpio-digital-io)) |
 
 Both services express Cartesian poses in the **`Robot_Body_Rotation_Link` frame** (torso
 upper-body, parent of both arm mounts).  This frame is independent of TORSO_LIFT and
@@ -337,6 +339,65 @@ python3 ~/topstar_ros2/example/h1_fk_ik_demo.py --dry-run
 | `position` | `float32` | Current position: `0.0` = open, `1.0` = closed |
 | `effort` | `float32` | Motor effort estimate |
 | `status` | `uint8` | `0` = OK, non-zero = error |
+
+### H1 GPIO (Digital I/O)
+
+DI/DO are exposed as a single logical bank of 16 channels, split underneath
+across the two xapi arm controllers. The hardware mapping is internal to the
+node and not visible to ROS2 callers:
+
+| Logical addr | Hardware | Local addr |
+|---|---|---|
+| 0–7 | robot1 (left arm) | 0–7 |
+| 8–15 | robot0 (right arm) | 0–7 |
+
+**`SetDO` request / response** (`/gpio/set_do`):
+
+```
+uint8 addr    # logical addr 0-15 (0-7 left arm, 8-15 right arm)
+bool state
+---
+bool success
+string message
+```
+
+The service **blocks until the DO readback confirms the requested state**
+(~0.1 s typical on hardware, 0.5 s timeout). `success=True` means the output
+is verified set, not merely that the command was queued — this replaces xapi's
+`wait_set_do_done()`, which cannot be called from the ROS2 node without
+stalling the 50 Hz servo loop. On timeout the service returns `success=False`
+with a diagnostic message. The service runs in its own callback group under a
+multi-threaded executor, so waiting does not delay `/lowstate` publishing or
+command subscriptions.
+
+**`GpioState` fields** (`/gpio/state`, published at `state_hz`):
+
+| Field | Type | Description |
+|---|---|---|
+| `di` | `bool[16]` | Digital input readback, logical addr 0–15 |
+| `do_state` | `bool[16]` | Digital output readback, logical addr 0–15 |
+| `tick` | `uint32` | Monotonic publish counter |
+
+**Command-line usage** (node must be running):
+
+```bash
+# Set DO3 on, then off
+ros2 service call /gpio/set_do topstar_hg/srv/SetDO "{addr: 3, state: true}"
+ros2 service call /gpio/set_do topstar_hg/srv/SetDO "{addr: 3, state: false}"
+
+# Watch DI/DO readback
+ros2 topic echo /gpio/state
+```
+
+**Functional test:**
+
+```bash
+# Mock-backend test, no ROS2 required
+python3 ~/topstar_ros2/example/test_h1_gpio.py --dry-run
+
+# Live test against the running node (/gpio/set_do + /gpio/state)
+python3 ~/topstar_ros2/example/test_h1_gpio.py
+```
 
 ### H1 Backends
 

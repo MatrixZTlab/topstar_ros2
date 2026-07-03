@@ -24,6 +24,14 @@ Published:
   /lowstate         topstar_hg/msg/LowState     — joint + IMU state (slots 0–17)
   /hand/right/state topstar_hg/msg/GripperState — right gripper state
   /hand/left/state  topstar_hg/msg/GripperState — left gripper state
+  /gpio/state       topstar_hg/msg/GpioState    — DI[16] + DO[16] readback (unified logical
+                                                  addr 0-15; 0-7 left arm, 8-15 right arm)
+
+Services:
+  /gpio/set_do      topstar_hg/srv/SetDO        — set one digital output (addr 0-15, state).
+                                                  Blocks until the DO readback confirms the
+                                                  change (~0.1 s typical, 0.5 s timeout);
+                                                  success=True means verified, not queued.
 
 The node shares an H1Bridge instance with the MuJoCo simulation loop.
 It can be instantiated two ways:
@@ -31,7 +39,7 @@ It can be instantiated two ways:
   Standalone (simulation):
     bridge = H1Bridge(...)  # already started by caller
     node = H1Ros2Node(bridge)
-    rclpy.spin(node)
+    rclpy.spin(node, executor=MultiThreadedExecutor())  # SetDO blocks in its own group
 
   Via launch file (recommended):
     ros2 launch topstar_ros2_example h1_sim.launch.py
@@ -48,12 +56,14 @@ from typing import Any
 import numpy as np
 
 import rclpy
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 
 from geometry_msgs.msg import Twist
-from topstar_hg.msg import LowCmd, LowState, MotorCmd, MotorState, IMUState, GripperCmd, GripperState
-from topstar_hg.srv import GetArmFK, GetArmIK
+from topstar_hg.msg import LowCmd, LowState, MotorCmd, MotorState, IMUState, GripperCmd, GripperState, GpioState
+from topstar_hg.srv import GetArmFK, GetArmIK, SetDO
 from topstar_api.msg import Request as ArmRequest, Response as ArmResponse
 
 from topstar_h1.backends import create_backend
@@ -116,6 +126,13 @@ ARM_API_ID_MOVE_JOINTS_TIMED = 1001
 ARM_ERR_OK = 0
 ARM_ERR_INVALID_PARAMS = 1001
 ARM_ERR_INTERNAL = 1002
+
+
+# SetDO verification: the xapi controller applies a DO asynchronously
+# (~0.07 s measured on hardware) and the DO readback refreshes with the
+# 50 Hz control cycle, so end-to-end confirmation typically takes ~0.1 s.
+_SET_DO_TIMEOUT_S = 0.5       # ~5x the expected latency
+_SET_DO_POLL_PERIOD_S = 0.02  # one readback cycle
 
 
 # QoS matching the topstar_hg convention (sensor data)
@@ -187,6 +204,18 @@ class H1Ros2Node(Node):
         self._gripper_left_pub = self.create_publisher(
             GripperState, "/hand/left/state", _SENSOR_QOS,
         )
+        self._gpio_state_pub = self.create_publisher(
+            GpioState, "/gpio/state", _SENSOR_QOS,
+        )
+        # SetDO blocks up to _SET_DO_TIMEOUT_S waiting for hardware readback,
+        # so it gets its own callback group: under a MultiThreadedExecutor the
+        # wait then cannot stall the state timer or command subscriptions.
+        self._set_do_cb_group = MutuallyExclusiveCallbackGroup()
+        self._set_do_srv = self.create_service(
+            SetDO, "/gpio/set_do", self._on_set_do,
+            callback_group=self._set_do_cb_group,
+        )
+        self._gpio_tick = 0
 
         # ── Arm API (topstar_api request/response) ────────────────────────
         self._arm_req_sub = self.create_subscription(
@@ -403,6 +432,45 @@ class H1Ros2Node(Node):
 
         self._arm_resp_pub.publish(resp)
 
+    def _on_set_do(self, req: SetDO.Request, resp: SetDO.Response) -> SetDO.Response:
+        """Set one digital output (logical addr 0-15; 0-7 left arm, 8-15 right arm).
+
+        success=True means the DO *readback* confirmed the requested state,
+        not merely that the command was queued.  The wait replaces xapi's
+        wait_set_do_done(), which cannot be called from this process (the
+        connection handle lives in the InterpController child process, and
+        blocking its 50 Hz servo loop would stall arm motion).
+        """
+        if not (0 <= req.addr <= 15):
+            resp.success = False
+            resp.message = f"addr must be 0-15, got {req.addr}"
+            return resp
+        try:
+            self._bridge.set_do(req.addr, req.state)
+        except Exception as exc:
+            resp.success = False
+            resp.message = str(exc)
+            return resp
+
+        deadline = time.monotonic() + _SET_DO_TIMEOUT_S
+        while time.monotonic() < deadline:
+            try:
+                do = self._bridge.get_gpio_state()["do"]
+            except Exception:
+                do = None
+            if do is not None and bool(do[req.addr]) == bool(req.state):
+                resp.success = True
+                resp.message = ""
+                return resp
+            time.sleep(_SET_DO_POLL_PERIOD_S)
+
+        resp.success = False
+        resp.message = (
+            f"DO{req.addr} readback did not reach {bool(req.state)} "
+            f"within {_SET_DO_TIMEOUT_S:.1f}s"
+        )
+        return resp
+
     def _on_base_cmd(self, msg: Twist) -> None:
         """Receive a Twist and forward to the wheel base."""
         self._bridge.set_base_velocity(
@@ -460,6 +528,20 @@ class H1Ros2Node(Node):
                 gs.position = float(gripper_fb[arm_idx])
             pub.publish(gs)
 
+        try:
+            gpio = self._bridge.get_gpio_state()
+            di, do = gpio["di"], gpio["do"]
+        except Exception as exc:
+            self.get_logger().warn(f"get_gpio_state failed: {exc}", throttle_duration_sec=5.0)
+            di, do = [False] * 16, [False] * 16
+
+        gpio_msg = GpioState()
+        gpio_msg.di = [bool(x) for x in di]
+        gpio_msg.do_state = [bool(x) for x in do]
+        self._gpio_tick += 1
+        gpio_msg.tick = self._gpio_tick
+        self._gpio_state_pub.publish(gpio_msg)
+
 
 def main(args=None) -> None:
     """Entry point for ros2 run / launch."""
@@ -498,8 +580,11 @@ def main(args=None) -> None:
 
     node = H1Ros2Node(bridge)
     node.get_logger().info(f"H1 backend selected: {backend_kind}")
+    # MultiThreadedExecutor so the blocking SetDO service (own callback
+    # group) runs alongside the state timer and command subscriptions.
+    executor = MultiThreadedExecutor(num_threads=2)
     try:
-        rclpy.spin(node)
+        rclpy.spin(node, executor=executor)
     finally:
         node.destroy_node()
         bridge.stop()

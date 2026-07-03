@@ -147,6 +147,7 @@ class H1UpperBodyController:
                     cfg["robot0"]["gripper_in_addr"],
                 ],
                 max_gripper_speed=cfg["robot0"].get("gripper_speed", 100.0),
+                io_start=8,
             )
             self._robot1 = InterpController(
                 shm_manager=shm_manager,
@@ -162,6 +163,7 @@ class H1UpperBodyController:
                     cfg["robot1"]["gripper_in_addr"],
                 ],
                 max_gripper_speed=cfg["robot1"].get("gripper_speed", 100.0),
+                io_start=0,
             )
 
     def start(self) -> None:
@@ -219,6 +221,27 @@ class H1UpperBodyController:
                 s1.get("TargetGripper", 0.0),
             ]),
         }
+
+    def get_gpio_state(self) -> dict[str, np.ndarray]:
+        """Unified logical GPIO bank (addr 0-15): 0-7 left arm, 8-15 right arm."""
+        s0 = self._robot0.get_state()
+        s1 = self._robot1.get_state()
+        di = np.zeros(16, dtype=bool)
+        do = np.zeros(16, dtype=bool)
+        di[0:8] = np.asarray(s1.get("DI", np.zeros(8)), dtype=bool)
+        do[0:8] = np.asarray(s1.get("DO", np.zeros(8)), dtype=bool)
+        di[8:16] = np.asarray(s0.get("DI", np.zeros(8)), dtype=bool)
+        do[8:16] = np.asarray(s0.get("DO", np.zeros(8)), dtype=bool)
+        return {"di": di, "do": do}
+
+    def set_do(self, addr: int, state: bool) -> None:
+        """Set a digital output at logical addr 0-15 (0-7 left arm, 8-15 right arm)."""
+        if not (0 <= addr <= 15):
+            raise ValueError(f"addr must be 0-15, got {addr}")
+        if addr < 8:
+            self._robot1.set_do(addr, int(bool(state)))
+        else:
+            self._robot0.set_do(addr, int(bool(state)))
 
     def set_joints(
         self,

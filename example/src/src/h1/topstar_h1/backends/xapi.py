@@ -67,3 +67,9 @@ class H1XapiBackend:
 
     def set_base_velocity(self, vx: float, vy: float, omega: float) -> None:
         _ = (vx, vy, omega)
+
+    def get_gpio_state(self) -> dict[str, Any]:
+        return self._upper_body.get_gpio_state()
+
+    def set_do(self, addr: int, state: bool) -> None:
+        self._upper_body.set_do(addr, state)

@@ -82,6 +82,7 @@ class MockInterpController:
         self._waypoint_start_time = 0.0
         self._waypoint_end_time = 0.0
         self._gripper_target = 0.0
+        self._do = np.zeros(8, dtype=int)
         self._joints_init = (
             self._xapi_to_mj(np.array(joints_init, dtype=np.float64))
             if joints_init is not None else None
@@ -124,8 +125,12 @@ class MockInterpController:
             "TargetQ": self._mj_to_xapi(self._current_target),
             "TargetGripper": float(self._gripper_target),
             "gripper_position": float(self._gripper_target),
-            "DI": 0,
+            "DI": np.zeros(8, dtype=int),
+            "DO": self._do.copy(),
         }
+
+    def set_do(self, addr: int, state: int) -> None:
+        self._do[addr] = int(bool(state))
 
     def schedule_waypoint(
         self,

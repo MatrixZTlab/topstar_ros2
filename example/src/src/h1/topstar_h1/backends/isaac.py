@@ -85,3 +85,10 @@ class H1IsaacBackend:
             self._cmd_sock.send(payload, zmq.NOBLOCK)
         except zmq.Again:
             pass
+
+    def get_gpio_state(self) -> dict[str, Any]:
+        # Isaac Sim bridge has no GPIO model yet — report all-clear.
+        return {"di": np.zeros(16, dtype=bool), "do": np.zeros(16, dtype=bool)}
+
+    def set_do(self, addr: int, state: bool) -> None:
+        pass

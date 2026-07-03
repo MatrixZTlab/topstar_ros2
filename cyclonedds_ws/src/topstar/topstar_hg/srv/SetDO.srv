@@ -1,0 +1,5 @@
+uint8 addr    # logical addr 0-15 (0-7 left arm, 8-15 right arm)
+bool state
+---
+bool success
+string message

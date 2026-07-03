@@ -94,3 +94,9 @@ class H1MujocoBackend:
 
     def set_gripper(self, gripper: np.ndarray) -> None:
         self._bridge.set_gripper(gripper)
+
+    def get_gpio_state(self) -> dict[str, Any]:
+        return self._bridge.get_gpio_state()
+
+    def set_do(self, addr: int, state: bool) -> None:
+        self._bridge.set_do(addr, state)

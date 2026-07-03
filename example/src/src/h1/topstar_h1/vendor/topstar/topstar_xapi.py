@@ -259,6 +259,22 @@ class RobotAPI:
             raise Exception()
         return state
 
+    def get_di_list(self, index: int = 0, count: int = 8):
+        try:
+            return x5.get_di(self.handle, index, count)
+        except x5.RobException as exc:
+            print(f"错误代码：{exc.error_code}")
+            print(f"错误信息：{exc.error_message}")
+            raise Exception()
+
+    def get_do_list(self, index: int = 0, count: int = 8):
+        try:
+            return x5.get_do(self.handle, index, count)
+        except x5.RobException as exc:
+            print(f"错误代码：{exc.error_code}")
+            print(f"错误信息：{exc.error_message}")
+            raise Exception()
+
     def get_joint_velocities(self):
         return np.zeros(7), np.zeros(2)
 
@@ -361,7 +377,7 @@ class InterpController(mp.Process):
                  robot_ip=None,
                  num_joints=6,
                  scale=np.ones((9,)),
-                 in_addr=None,
+                 io_start=0,
                  gripper_addr=None,
                  gripper_enabled=False,
                  ):
@@ -387,8 +403,8 @@ class InterpController(mp.Process):
         self.robot_ip = robot_ip
         self.num_joints = num_joints
         self.scale = scale
-        self.in_addr = in_addr
-        self.gripper_adddr = gripper_addr
+        self.io_start = io_start
+        self.gripper_addr = gripper_addr
         self.gripper_enabled = gripper_enabled
 
         if get_max_k is None:
@@ -400,7 +416,9 @@ class InterpController(mp.Process):
             'target_pose': np.zeros((9,), dtype=np.float64),
             'gripper_position': 0.0,
             'duration': 0.0,
-            'target_time': 0.0
+            'target_time': 0.0,
+            'do_addr': 0,
+            'do_state': 0,
         }
         input_queue = SharedMemoryQueue.create_from_examples(
             shm_manager=shm_manager,
@@ -423,7 +441,8 @@ class InterpController(mp.Process):
         example['gripper_position'] = 0
         example['robot_receive_timestamp'] = time.perf_counter()
         example['robot_timestamp'] = time.perf_counter()
-        example['DI'] = np.zeros(4, dtype=int)
+        example['DI'] = np.zeros(8, dtype=int)
+        example['DO'] = np.zeros(8, dtype=int)
         ring_buffer = SharedMemoryRingBuffer.create_from_examples(
             shm_manager=shm_manager,
             examples=example,
@@ -522,8 +541,8 @@ class InterpController(mp.Process):
     def set_do(self, addr, state):
         message = {
             'cmd': Command.SETDO.value,
-            'gripper_position': addr,
-            'target_time': state
+            'do_addr': addr,
+            'do_state': state
         }
         self.input_queue.put(message)
 
@@ -542,7 +561,7 @@ class InterpController(mp.Process):
         try:
             api = RobotAPI(self.robot_ip, self.num_joints, self.scale)
             gripper = (
-                VacuumGripper(api, out_addr=self.gripper_adddr[0], in_addr=self.gripper_adddr[1])
+                VacuumGripper(api, out_addr=self.gripper_addr[0], in_addr=self.gripper_addr[1])
                 if self.gripper_enabled else None
             )
         except:
@@ -619,10 +638,15 @@ class InterpController(mp.Process):
                 for key, func_name in self.receive_keys:
                     value, ext = getattr(api, func_name)()
                     state[key] = np.concatenate((value, ext))
-                state['DI'] = np.zeros(4, dtype=int)
-                if self.in_addr is not None:
-                    for i in self.in_addr:
-                        state['DI'][i] = api.get_di(i)
+                # Bulk-read the first 8 DI/DO channels in one call each instead of
+                # polling per-index — cheaper on the xapi bus and keeps the GPIO
+                # readback in lockstep with the 50 Hz servo cycle.
+                try:
+                    state['DI'] = np.array(api.get_di_list(self.io_start, 8), dtype=int)
+                    state['DO'] = np.array(api.get_do_list(self.io_start, 8), dtype=int)
+                except Exception:
+                    state['DI'] = np.zeros(8, dtype=int)
+                    state['DO'] = np.zeros(8, dtype=int)
                 t_recv = time.perf_counter()
                 state['robot_receive_timestamp'] = t_recv
                 state['robot_timestamp'] = t_recv - self.receive_latency
@@ -666,8 +690,8 @@ class InterpController(mp.Process):
                         # stop immediately, ignore later commands
                         break
                     elif cmd == Command.SETDO.value:
-                        addr = int(command['gripper_position'])
-                        state = int(command['target_time'])
+                        addr = int(command['do_addr'])
+                        state = int(command['do_state'])
                         api.set_do(addr, state)
                     elif cmd == Command.SERVOL.value:
                         # since curr_pose always lag behind curr_target_pose

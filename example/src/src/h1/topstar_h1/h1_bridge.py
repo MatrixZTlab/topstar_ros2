@@ -89,3 +89,9 @@ class H1Bridge:
 
     def set_base_velocity(self, vx: float, vy: float, omega: float) -> None:
         self.base_ctrl.set_command(vx=float(vx), vy=float(vy), omega=float(omega))
+
+    def get_gpio_state(self) -> dict[str, Any]:
+        return self.upper_body.get_gpio_state()
+
+    def set_do(self, addr: int, state: bool) -> None:
+        self.upper_body.set_do(addr, state)
