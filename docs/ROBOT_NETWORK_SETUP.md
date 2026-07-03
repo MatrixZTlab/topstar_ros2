@@ -2,27 +2,23 @@
 
 ## Overview
 
-The robot runs two onboard computers connected by a dedicated wired subnet. A development
-workstation connects to the robot via a second subnet on Computer B, with a WireGuard VPN
-tunnel providing reliable ROS2 DDS discovery.
+The robot exposes ROS2 topics over a direct wired connection from Computer A to the
+developer's workstation. The design follows the same pattern as Unitree robots: one
+dedicated Ethernet port on Computer A, a fixed subnet, and a one-line environment
+variable on the dev PC.
 
 ```
-Dev PC(s)                   Computer B                 Computer A
-192.168.36.x  ── subnet36 ──  192.168.36.10            192.168.37.10
-10.0.0.1      ══ WireGuard ══════════════════════════  10.0.0.2 / 10.0.0.3
-                               192.168.37.11  ── subnet37 ──
+Dev PC                         Computer A
+192.168.37.x  ── direct wire ──  192.168.37.10 (eno1)
 ```
 
-| Machine | Role | Subnet 36 IP | Subnet 37 IP | WiFi IP | WireGuard IP |
-|---|---|---|---|---|---|
-| Computer A (Robot 1) | Motion control, ROS2 bridge | — | 192.168.37.10 (eno1) | 192.168.1.11 (wlp4s0) | 10.0.0.2 (wg0) |
-| Computer A (Robot 2) | Motion control, ROS2 bridge | — | 192.168.37.10 (eno1) | 192.168.1.12 (wlp4s0) | 10.0.0.3 (wg0) |
-| Computer B | User dev (Jetson, camera, etc.) | 192.168.36.10 (lan2) | 192.168.37.11 (lan1) | — | — |
-| Dev PC | Development / monitoring | 192.168.36.x | — | 192.168.1.x | 10.0.0.10+ (wg0) |
+| Machine | Role | Wired IP | WiFi IP |
+|---|---|---|---|
+| Computer A (Robot 1) | Motion control, ROS2 bridge | 192.168.37.10 (eno1) | 192.168.1.11 (wlp4s0) |
+| Computer A (Robot 2) | Motion control, ROS2 bridge | 192.168.37.10 (eno1) | 192.168.1.12 (wlp4s0) |
+| Dev PC | Development / monitoring | 192.168.37.x (static) | — |
 
-Both robots share the same wired subnet IPs and are used exclusively (one at a time).
-Computer B acts as a router between the two wired subnets (IP forwarding enabled).
-Multiple dev PCs can connect simultaneously — each is assigned a unique WireGuard IP.
+Both robots share the same wired IP and are used exclusively (one at a time).
 
 ROS2 domain IDs separate the two robots:
 
@@ -33,92 +29,70 @@ ROS2 domain IDs separate the two robots:
 
 ---
 
-## How It Works
+## Setting Up a New Dev PC
 
-### WireGuard VPN (recommended)
+### 1. Assign a static IP
 
-DDS multicast does not cross subnet boundaries, and cross-subnet unicast discovery is
-fragile (multi-locator conflicts, MTU mismatches, routing timing). The recommended
-approach is a WireGuard VPN tunnel that places the dev PC and Computer A on the same
-virtual subnet (10.0.0.0/24).
+Set your wired interface to a static IP in the `192.168.37.x` range (any address from
+`.20` to `.99` is free). Example using NetworkManager:
 
-- Dev PC sends SPDP unicast to Computer A's WireGuard IP (10.0.0.2 or 10.0.0.3)
-- Both peers are on the same /24 — no routing through B needed for DDS traffic
-- The tunnel is encrypted UDP, carried over the physical wired path (port 51820)
-- `wg-quick@wg0` is enabled as a systemd service on Computer A — survives reboots
+```bash
+# Replace enp131s0 with your actual wired interface name (ip link show)
+sudo nmcli connection modify "Wired connection 1" \
+  ipv4.method manual \
+  ipv4.addresses 192.168.37.40/24
+sudo nmcli connection up "Wired connection 1"
+```
 
-Both robots share the same wired IP (192.168.37.10) but have different WireGuard IPs.
-Each dev PC gets a unique IP in `10.0.0.10+`, auto-assigned by `devpc_setup.sh` or
-`register_wireguard.sh`. A dev PC keeps the same IP across both robots.
+Verify connectivity:
+```bash
+ping 192.168.37.10   # should reach Computer A
+```
 
-### WiFi (fallback)
+### 2. Create your setup script
 
-Computer A's `wlp4s0` and the dev PC's WiFi interface are on the same 192.168.1.x
-subnet. Multicast discovery works directly. The WiFi setup scripts (`setup_r1.sh`,
-`setup.sh`) use this path.
+Create `~/topstar_ros2/setup_wired.sh` (Robot 2) and/or `setup_wired_r1.sh` (Robot 1):
 
-### IP Routing
+```bash
+# setup_wired.sh — Robot 2
+#!/bin/bash
+echo "Setup topstar ros2 environment"
+source /opt/ros/humble/setup.bash
+source $HOME/topstar_ros2/cyclonedds_ws/install/setup.bash
+if [ -f "$HOME/topstar_ros2/example/install/setup.bash" ]; then
+    source $HOME/topstar_ros2/example/install/setup.bash
+fi
+export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+export ROS_DOMAIN_ID=2
+# Replace enp131s0 with your wired interface name (ip link show)
+export CYCLONEDDS_URI='<CycloneDDS><Domain><General><Interfaces><NetworkInterface name="enp131s0" priority="default" multicast="default"/></Interfaces><MaxMessageSize>1438B</MaxMessageSize></General><Discovery><Peers><Peer Address="192.168.37.10"/></Peers></Discovery></Domain></CycloneDDS>'
+timeout 5 ros2 daemon stop 2>/dev/null || true
+```
 
-B forwards packets between the two wired subnets. Each machine has a static route
-pointing to B as the gateway for the other subnet:
+Copy and change `ROS_DOMAIN_ID=1` for Robot 1 (`setup_wired_r1.sh`).
 
-- **Dev PC → A**: route `192.168.37.0/24 via 192.168.36.10`
-- **A → Dev PC**: route `192.168.36.0/24 via 192.168.37.11`
+### 3. Use in each shell session
 
-This routing is required for WireGuard handshake packets (port 51820 UDP) to reach
-Computer A. Plain IP routing works reliably; only DDS discovery (UDP multicast/unicast
-with specific locator negotiation) is unreliable cross-subnet.
+```bash
+source ~/topstar_ros2/setup_wired.sh    # Robot 2
+source ~/topstar_ros2/setup_wired_r1.sh # Robot 1
+```
 
-### ROS2 Bridge on Computer A
+Verify:
+```bash
+ros2 topic list --no-daemon   # should show /lowstate, /lowcmd, etc.
+```
 
-The robot's DDS bridge (`topstar_bridge_v2`) runs as a systemd service. Its DDS
-interface selection is controlled entirely by `/etc/cyclonedds/config.xml`. The config
-binds DDS to `eno1` (wired), `wlp4s0` (WiFi), and `wg0` (WireGuard) so that dev PCs
-can connect via any of these paths.
-
-> **Important:** The `--network_interface` flag must be absent from the bridge service's
-> `ExecStart` line. If a robot software update restores it, remove it:
-> ```bash
-> sudo sed -i 's/ --network_interface=[^ ]*//' /etc/systemd/system/topstar_bridge_v2.service
-> sudo systemctl daemon-reload && sudo systemctl restart topstar_bridge_v2.service
-> ```
-
-### MTU Constraint
-
-B's `lan1` interface (subnet 37) has a non-standard MTU of **1466** bytes. The
-`MaxMessageSize=1438B` setting (1466 − 20 IP − 8 UDP) keeps RTPS messages within the
-path MTU. The WireGuard interface (`wg0`) uses `MaxMessageSize=1386B` (WireGuard MTU).
+To persist a default, add the `source` line to `~/.bashrc`.
 
 ---
 
-## Persistent Configuration Details
+## Computer A Configuration
 
-### Computer B — IP Forwarding
-
-```
-/etc/sysctl.d/99-ip-forward.conf
-  net.ipv4.ip_forward=1
-```
-
-### Computer A — Static Route
-
-The route to subnet 36 is defined in netplan — **not** via `nmcli`, because netplan
-regenerates NetworkManager connection files on reboot and wipes `nmcli` changes:
-
-```yaml
-# /etc/netplan/01-network-manager-all.yaml  (relevant section)
-    eno1:
-      addresses:
-        - 192.168.37.10/24
-      routes:
-        - to: 192.168.36.0/24
-          via: 192.168.37.11
-```
-
-### Computer A — CycloneDDS Config
+### CycloneDDS
 
 `/etc/cyclonedds/config.xml` (referenced by `CYCLONEDDS_URI=file:///etc/cyclonedds/config.xml`
-in the bridge service environment):
+in the bridge service):
 
 ```xml
 <CycloneDDS>
@@ -126,193 +100,82 @@ in the bridge service environment):
     <General>
       <Interfaces>
         <NetworkInterface name="eno1"/>
-        <NetworkInterface name="wlp4s0"/>
-        <NetworkInterface name="wg0"/>
       </Interfaces>
       <MaxMessageSize>1438B</MaxMessageSize>
     </General>
-    <Discovery>
-      <Peers>
-        <Peer Address="192.168.37.10"/>
-        <Peer Address="192.168.37.11"/>
-        <Peer Address="192.168.36.10"/>
-        <Peer Address="192.168.36.40"/>
-        <Peer Address="10.0.0.1"/>
-      </Peers>
-    </Discovery>
   </Domain>
 </CycloneDDS>
 ```
 
-Note: `MaxMessageSize` belongs in `<General>`, not `<Internal>` — newer CycloneDDS
-versions deprecated the `<Internal>` location.
+No peer list is needed — the dev PC initiates discovery by pointing its
+`CYCLONEDDS_URI` at Computer A's IP. Computer A responds and bidirectional
+discovery is established.
 
-### Computer A — WireGuard Config
+### Bridge Service
 
-`/etc/wireguard/wg0.conf` (managed by `wg-quick@wg0`, enabled at boot):
+`topstar_bridge_v2.service` uses the CycloneDDS config above via the
+`CYCLONEDDS_URI=file:///etc/cyclonedds/config.xml` environment variable.
+No `--network_interface` flag should be present on the `ExecStart` line.
 
-```ini
-[Interface]
-Address = 10.0.0.2/24          # 10.0.0.3/24 for Robot 2
-PrivateKey = <robot_private_key>
-ListenPort = 51820
-
-[Peer]
-# Dev PC 1 (10.0.0.10+, unique per machine)
-PublicKey = <devpc1_public_key>
-AllowedIPs = 10.0.0.10/32
-PersistentKeepalive = 25
-
-[Peer]
-# Dev PC 2
-PublicKey = <devpc2_public_key>
-AllowedIPs = 10.0.0.11/32
-PersistentKeepalive = 25
-```
-
-Each dev PC is a separate `[Peer]` entry. `devpc_setup.sh` and `register_wireguard.sh`
-add new peers without removing existing ones.
-
-### Dev PC — WireGuard Config
-
-`/etc/wireguard/wg0.conf` (generated by `devpc_setup.sh`):
-
-```ini
-[Interface]
-Address = 10.0.0.10/24    # unique per dev PC, assigned by devpc_setup.sh
-PrivateKey = <devpc_private_key>
-ListenPort = 51820
-
-[Peer]
-# Robot 1 Computer A
-PublicKey = xIHu3bWA+kLKelWWmYnIn3ArY8Eg5N2k9yGRsIp0R1I=
-Endpoint = 192.168.37.10:51820
-AllowedIPs = 10.0.0.2/32
-PersistentKeepalive = 25
-
-[Peer]
-# Robot 2 Computer A
-PublicKey = 01d+Yq8RYZ/ReOWMkWBQDIsUs2z29qt8gg2hmF1liHY=
-Endpoint = 192.168.37.10:51820
-AllowedIPs = 10.0.0.3/32
-PersistentKeepalive = 25
-```
-
-Robot public keys are stored in `robots_wg.conf`. Each dev PC is registered as a
-separate peer on the robot with its own `/32` AllowedIPs entry.
-
-### Computer B — setup.sh
-
-`~/topstar_ros2/setup.sh` on B must set the correct domain and stop any stale daemon:
+To update the CycloneDDS config on Computer A:
 
 ```bash
-export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
-export ROS_DOMAIN_ID=2
-export CYCLONEDDS_URI='<CycloneDDS><Domain><General><Interfaces><NetworkInterface name="lan1" priority="default" multicast="default"/></Interfaces></General></Domain></CycloneDDS>'
-ros2 daemon stop 2>/dev/null || true
+# From dev PC — write new config then restart bridge
+scp /path/to/config.xml test@192.168.37.10:/tmp/config_new.xml
+ssh test@192.168.37.10 "echo '123456' | sudo -kS cp /tmp/config_new.xml /etc/cyclonedds/config.xml && \
+  echo '123456' | sudo -kS systemctl restart topstar_bridge_v2.service"
 ```
-
----
-
-## Setting Up a New Dev PC
-
-Connect the dev PC to subnet 36 (wired, via Computer B) and assign a static IP
-(e.g. `192.168.36.41`). Then run the automated setup script:
-
-```bash
-git clone <repo_url> ~/topstar_ros2
-cd ~/topstar_ros2
-bash devpc_setup.sh
-```
-
-`devpc_setup.sh` does the following automatically:
-1. Detects the subnet-36 wired interface and optional WiFi interface
-2. Adds the static route `192.168.37.0/24 via 192.168.36.10` and persists it via nmcli
-3. Generates WiFi setup scripts (`setup.sh`, `setup_r1.sh`) with the detected interface names
-4. Installs WireGuard, generates a keypair, writes `/etc/wireguard/wg0.conf` with both
-   robots as peers (using public keys from `robots_wg.conf`), and starts `wg-quick@wg0`
-5. Registers this dev PC's public key on the currently connected robot
-
-### Registering with the second robot
-
-Since both robots share the same wired IP, `devpc_setup.sh` can only register with one
-robot per run. Switch to the other robot's network and run:
-
-```bash
-bash ~/topstar_ros2/register_wireguard.sh
-```
-
-This adds the dev PC as a new peer with the same IP it was assigned on the first robot.
-
-### Registering a second dev PC
-
-On the new dev PC, run `devpc_setup.sh` as normal. It will auto-assign the next available
-IP (e.g. `10.0.0.11`) and add it as a separate peer — the first dev PC's registration
-is untouched. Run `register_wireguard.sh` on each robot to register with both.
-
-### Using the setup scripts
-
-After `devpc_setup.sh` completes, source the appropriate script in each shell session:
-
-```bash
-source ~/topstar_ros2/setup_wg_r1.sh    # Robot 1 via WireGuard (recommended)
-source ~/topstar_ros2/setup_wg_r2.sh    # Robot 2 via WireGuard (recommended)
-source ~/topstar_ros2/setup_r1.sh       # Robot 1 via WiFi (fallback)
-source ~/topstar_ros2/setup.sh          # Robot 2 via WiFi (fallback)
-```
-
-To persist a default, add one of the above `source` lines to `~/.bashrc`.
 
 ---
 
 ## Troubleshooting
 
-**`!rclpy.ok()` error from `ros2 topic list`**
-A stale `ros2 daemon` is running with the wrong environment (wrong domain, wrong rmw,
-or started before the setup script was sourced). The setup scripts call `ros2 daemon stop`
-to handle this, but if the error persists, run manually:
+**`ros2 topic list` hangs or shows no topics**
+Use `--no-daemon` to bypass the daemon:
 ```bash
-ros2 daemon stop && sleep 1 && ros2 topic list
+ros2 topic list --no-daemon
 ```
+If that works, kill any stale daemon: `ros2 daemon stop`, then retry normally.
 
-**WireGuard tunnel not coming up after reboot**
-Verify `wg-quick@wg0` is enabled on both ends:
+**`!rclpy.ok()` error**
+A stale daemon is running with the wrong DDS environment. Stop it and re-source:
 ```bash
-# Dev PC
-sudo systemctl enable wg-quick@wg0
-
-# Computer A (via SSH)
-sshpass -p '123456' ssh test@192.168.37.10 'systemctl is-enabled wg-quick@wg0'
+ros2 daemon stop && sleep 1
+source ~/topstar_ros2/setup_wired.sh
 ```
-
-**WireGuard connected (ping 10.0.0.2 works) but `ros2 topic list` only shows local topics**
-Computer A's `/etc/cyclonedds/config.xml` may be missing `wg0` in its interface list,
-or the dev PC's public key may not be registered. Re-run `register_wireguard.sh`.
-
-**Robot topics not visible after reboot**
-Check in order:
-1. `ping 10.0.0.2` (or `10.0.0.3`) — if it fails, WireGuard is down; check both ends with `sudo systemctl status wg-quick@wg0`
-2. `ping 192.168.37.10` — if it fails, B's IP forwarding or static routes are down
-3. `sudo systemctl status topstar_bridge_v2.service` on A — confirm the bridge is active
 
 **Bridge service fails to start or exits immediately**
 Check the bridge log:
 ```bash
-sshpass -p '123456' ssh test@192.168.37.10 'journalctl -u topstar_bridge_v2.service -n 30 --no-pager'
+ssh test@192.168.37.10 'journalctl -u topstar_bridge_v2.service -n 30 --no-pager'
+```
+Common cause: `eno1: does not match an available interface` — the Ethernet cable
+is not plugged into Computer A. The bridge requires a live `eno1` to start.
+
+**`ping 192.168.37.10` fails**
+- Check the cable is connected
+- Check the dev PC's static IP is in `192.168.37.x/24` (`ip addr show`)
+- Check Computer A is powered on
+
+**Topics visible but data stops after a while**
+Likely a transient link interruption caused DDS heartbeat timeouts. Re-source the
+setup script (stops the daemon and resets DDS state):
+```bash
+source ~/topstar_ros2/setup_wired.sh
 ```
 
-**Python/rclpy subscriber on B receives no data even though C++ nodes work**
-A stale `ros2-daemon` running with Fast-DDS (rmw_fastrtps_cpp) is likely competing for
-the SPDP multicast port. Detect with:
-```bash
-pgrep -a ros2-daemon    # look for entries with "rmw_fastrtps"
-```
-Fix by stopping the daemon (`ros2 daemon stop`) and re-sourcing `setup.sh`.
+---
 
-**Topics visible from dev PC (WiFi) but not via WireGuard**
-Confirm Computer A's CycloneDDS config includes the `wg0` interface and `10.0.0.1` peer.
-If the config was changed, restart the bridge:
-```bash
-sshpass -p '123456' ssh test@192.168.37.10 \
-  "echo '123456' | sudo -S systemctl restart topstar_bridge_v2.service"
+## Future: Multiple Dev PCs
+
+When the internal Ethernet switch is installed inside the robot chassis, all dev
+PCs share the same wired access port. The configuration above is unchanged —
+each dev PC uses a different `192.168.37.x` static IP and the same setup script
+(with their own interface name). No per-robot configuration changes required.
+
+```
+[Switch, always powered with robot]
+  ├── Computer A eno1  (192.168.37.10)
+  ├── Computer B eno1  (192.168.37.11, future)
+  └── Chassis RJ45     → Dev PC(s) (192.168.37.20+)
 ```
