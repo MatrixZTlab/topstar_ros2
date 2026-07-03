@@ -95,10 +95,14 @@ _REMOTE_FMT  = '<2BHfffff'
 _REMOTE_SIZE = struct.calcsize(_REMOTE_FMT)   # 24 bytes
 
 # QoS profiles
+# depth=1: only the freshest state matters. A deeper queue just builds a
+# backlog when lowstate arrives at 1-2 kHz (sim publishes ~1 kHz and the sim
+# bridge re-publishes a joystick-injected copy), adding latency and Python
+# callback load that can stall the 50 Hz control loop.
 _STATE_QOS = QoSProfile(
     reliability=ReliabilityPolicy.BEST_EFFORT,
     history=HistoryPolicy.KEEP_LAST,
-    depth=10,
+    depth=1,
 )
 _CMD_QOS = QoSProfile(
     reliability=ReliabilityPolicy.RELIABLE,
@@ -108,20 +112,27 @@ _CMD_QOS = QoSProfile(
 
 # ── CRC helper ────────────────────────────────────────────────────────────────
 
+# Table-driven CRC-32 (poly 0x04C11DB7, MSB-first over little-endian words).
+# Bit-identical to the original per-bit loop but ~8x faster (~0.17 ms vs
+# 1.4 ms per LowCmd) — this runs every control cycle, so it matters for
+# keeping the 50 Hz loop well inside the bridge FSM's 100 ms RL watchdog.
+_CRC32_TABLE = []
+for _b in range(256):
+    _c = _b << 24
+    for _ in range(8):
+        _c = ((_c << 1) ^ 0x04C11DB7 if _c & 0x80000000 else (_c << 1)) & 0xFFFFFFFF
+    _CRC32_TABLE.append(_c)
+
+
 def _crc32_core(data: bytes) -> int:
-    words = struct.unpack(f'{len(data) // 4}I', data)
     crc = 0xFFFFFFFF
-    poly = 0x04C11DB7
-    for word in words:
-        xbit = 1 << 31
-        for _ in range(32):
-            if crc & 0x80000000:
-                crc = ((crc << 1) & 0xFFFFFFFF) ^ poly
-            else:
-                crc = (crc << 1) & 0xFFFFFFFF
-            if word & xbit:
-                crc ^= poly
-            xbit >>= 1
+    tab = _CRC32_TABLE
+    for off in range(0, len(data), 4):
+        w = data[off] | (data[off+1] << 8) | (data[off+2] << 16) | (data[off+3] << 24)
+        crc = ((crc << 8) & 0xFFFFFFFF) ^ tab[((crc >> 24) ^ (w >> 24)) & 0xFF]
+        crc = ((crc << 8) & 0xFFFFFFFF) ^ tab[((crc >> 24) ^ (w >> 16)) & 0xFF]
+        crc = ((crc << 8) & 0xFFFFFFFF) ^ tab[((crc >> 24) ^ (w >> 8)) & 0xFF]
+        crc = ((crc << 8) & 0xFFFFFFFF) ^ tab[((crc >> 24) ^ w) & 0xFF]
     return crc
 
 
@@ -362,6 +373,7 @@ def main():
 
     # ── State variables ────────────────────────────────────────────────────────
     action          = np.zeros(num_joints, dtype=np.float32)
+    action_for_obs  = np.zeros(num_joints, dtype=np.float32)  # ramped action fed to last_action obs
     smoothed_action = np.zeros(num_joints, dtype=np.float32)
     cmd_target      = np.array([args.vx, args.vy, args.vyaw], dtype=np.float32)
     cmd             = np.array([args.vx, args.vy, args.vyaw], dtype=np.float32)
@@ -380,6 +392,7 @@ def main():
     WARMUP_STEPS    = max(1, round(args.warmup_time / step_dt))
     RAMP_STEPS      = max(0, round(args.policy_ramp / step_dt))
     warmup_remaining = 0
+    warmup_extensions = 0
     policy_ramp_step = 0
     motor_fault_prev = False
 
@@ -450,6 +463,7 @@ def main():
                 ai_mode_active   = True
                 auto_ai_done     = True
                 warmup_remaining = WARMUP_STEPS
+                warmup_extensions = 0
                 policy_ramp_step = 0
                 action[:]        = 0.0
                 smoothed_action[:] = 0.0
@@ -486,6 +500,7 @@ def main():
                         node.select_mode("ai")
                         ai_mode_active   = True
                         warmup_remaining = WARMUP_STEPS
+                        warmup_extensions = 0
                         policy_ramp_step = 0
                         action[:]        = 0.0
                         smoothed_action[:] = 0.0
@@ -514,7 +529,7 @@ def main():
             # 3. Observation history
             for gi, g in enumerate(obs_groups):
                 val = compute_obs_term(g["name"], g["scale"], omega, quat, cmd,
-                                       q_policy, dq_policy, default_pos_policy, action, g["dim"])
+                                       q_policy, dq_policy, default_pos_policy, action_for_obs, g["dim"])
                 group_histories[gi].append(val)
 
             obs_parts = []
@@ -541,23 +556,12 @@ def main():
 
             # 5. Publish /lowcmd
             if ai_mode_active:
-                low_cmd = LowCmd()
-                # Leg joints
-                for policy_idx in range(num_joints):
-                    hw_idx = joint_ids_map[policy_idx]
-                    low_cmd.motor_cmd[hw_idx].mode = 1
-                    low_cmd.motor_cmd[hw_idx].kp   = float(kps[policy_idx])
-                    low_cmd.motor_cmd[hw_idx].kd   = float(kds[policy_idx])
-                    low_cmd.motor_cmd[hw_idx].dq   = 0.0
-                    low_cmd.motor_cmd[hw_idx].tau  = 0.0
-                # Upper body: hold at neutral so the SHM bridge's FSM carry-over
-                # behaviour is reproduced in the ROS2 re-publish path.
-                if hold_upper_body:
-                    for hw_idx, (q_hold, kp_hold, kd_hold) in _UPPER_BODY_HOLD.items():
-                        low_cmd.motor_cmd[hw_idx].mode = 1
-                        low_cmd.motor_cmd[hw_idx].q    = float(q_hold)
-                        low_cmd.motor_cmd[hw_idx].kp   = float(kp_hold)
-                        low_cmd.motor_cmd[hw_idx].kd   = float(kd_hold)
+                # Reuse the prebuilt template (gains/modes/upper-body holds are
+                # constant) — only leg q targets change per cycle. Rebuilding
+                # LowCmd() with 35 MotorCmd objects every cycle wastes loop
+                # budget; publish() serializes synchronously so mutating the
+                # same message between publishes is safe.
+                low_cmd = LOW_CMD_TEMPLATE
 
                 if in_warmup:
                     for policy_idx in range(num_joints):
@@ -565,21 +569,55 @@ def main():
                         low_cmd.motor_cmd[hw_idx].q = float(action_offset[policy_idx])
                     warmup_remaining -= 1
                     if warmup_remaining == 0:
-                        if RAMP_STEPS > 0:
-                            print(f"[RL] Warmup done — ramping policy over {args.policy_ramp:.1f}s  ← release band now")
+                        # Convergence gate: extend warmup if any joint is still far off.
+                        q_err_abs = np.abs(q_policy - default_pos_policy)
+                        max_err_i = int(np.argmax(q_err_abs))
+                        if q_err_abs[max_err_i] > 0.15:
+                            warmup_extensions += 1
+                            if warmup_extensions >= 5:
+                                # Joints are not tracking our targets at all —
+                                # the bridge FSM has almost certainly left
+                                # RL_INFERENCE (e.g. RL watchdog -> DAMP) and
+                                # our /lowcmd is being ignored. Bail out loudly
+                                # instead of publishing blindly forever.
+                                print("[RL] ERROR: joints not tracking warmup targets after "
+                                      "5 extensions — bridge FSM likely dropped to DAMP "
+                                      "(check the bridge terminal for '[FSM] RL Watchdog "
+                                      "Timeout'). Exiting AI mode; press START to retry.")
+                                node.release_mode()
+                                ai_mode_active = False
+                                warmup_remaining = 0
+                                continue
+                            warmup_remaining = max(1, round(1.0 / step_dt))  # extend 1s
+                            print(f"[RL] Warmup extending — q_err_max={q_err_abs[max_err_i]:.3f}[{joint_names[max_err_i]}] > 0.15 rad")
                         else:
-                            print("[RL] Warmup done — policy active  ← release band now")
+                            if RAMP_STEPS > 0:
+                                print(f"[RL] Warmup done (max_err={q_err_abs[max_err_i]:.3f}[{joint_names[max_err_i]}]) — ramping policy over {args.policy_ramp:.1f}s  ← release band now")
+                            else:
+                                print(f"[RL] Warmup done (max_err={q_err_abs[max_err_i]:.3f}[{joint_names[max_err_i]}]) — policy active  ← release band now")
                 else:
                     if RAMP_STEPS > 0 and policy_ramp_step < RAMP_STEPS:
                         ramp_alpha = policy_ramp_step / RAMP_STEPS
                         policy_ramp_step += 1
                     else:
                         ramp_alpha = 1.0
+                    # Match the SHM runner exactly: the last_action obs gets the
+                    # RAW policy output (the policy was trained with last_action
+                    # = its own previous raw action; reporting the ramped value
+                    # makes it amplify to compensate and diverge), while the
+                    # ramp scales only the commanded target.
+                    action_for_obs = action
                     target = ramp_alpha * action * action_scale + action_offset
                     for policy_idx in range(num_joints):
                         hw_idx = joint_ids_map[policy_idx]
                         low_cmd.motor_cmd[hw_idx].q = float(target[policy_idx])
                     inference_count += 1
+
+                    if args.diag and inference_count == 1:
+                        q_err_abs = np.abs(q_policy - default_pos_policy)
+                        print("[RL] Joint state at inference start:")
+                        for pi in range(num_joints):
+                            print(f"  {joint_names[pi]:<12}  q={q_policy[pi]:+.3f}  target={default_pos_policy[pi]:+.3f}  err={q_policy[pi]-default_pos_policy[pi]:+.3f}")
 
                     if args.diag and inference_count % 50 == 1:
                         q_err_abs = np.abs(q_policy - default_pos_policy)

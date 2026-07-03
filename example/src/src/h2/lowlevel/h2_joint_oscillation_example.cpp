@@ -217,6 +217,20 @@ class H2JointOscillationSender : public rclcpp::Node {
     //      Kp[LEFT_ANKLE_PITCH], Kd[LEFT_ANKLE_PITCH]},
     // };
     return {
+      {"right_shoulder_roll", RIGHT_SHOULDER_ROLL, -1.2F, -0.2F, 0.25F, 0.0F,
+        Kp[RIGHT_SHOULDER_ROLL], Kd[RIGHT_SHOULDER_ROLL]},
+      {"right_shoulder_pitch", RIGHT_SHOULDER_PITCH, -0.3F, 0.0F, 0.25F, 0.0F,
+        Kp[RIGHT_SHOULDER_PITCH], Kd[RIGHT_SHOULDER_PITCH]},
+      {"right_elbow", RIGHT_ELBOW, 0.0F, 1.0F, 0.25F, 3.14F,
+        Kp[RIGHT_ELBOW], Kd[RIGHT_ELBOW]},
+
+      {"left_shoulder_roll", LEFT_SHOULDER_ROLL, 0.2F, 1.2F, 0.25F, 3.14F,
+        Kp[LEFT_SHOULDER_ROLL], Kd[LEFT_SHOULDER_ROLL]},
+      {"left_shoulder_pitch", LEFT_SHOULDER_PITCH, -0.3F, 0.0F, 0.25F, 0.0F,
+        Kp[LEFT_SHOULDER_PITCH], Kd[LEFT_SHOULDER_PITCH]},
+      {"left_elbow", LEFT_ELBOW, -1.0F, 0.0F, 0.25F, 0.0F,
+        Kp[LEFT_ELBOW], Kd[LEFT_ELBOW]},
+
       {"right_hip_pitch", RIGHT_HIP_PITCH, -0.6F, 0.6F, 0.25F, 0.0F,
         Kp[RIGHT_HIP_PITCH], Kd[RIGHT_HIP_PITCH]},
       {"right_knee", RIGHT_KNEE, 0.0F, 0.6F, 0.25F, 0.0F, Kp[RIGHT_KNEE],
@@ -473,11 +487,11 @@ class H2JointOscillationSender : public rclcpp::Node {
                       offset_ms);
         } else {
           const int64_t deviation_ms = offset_ms - wall_clock_baseline_ms_;
-          if (deviation_ms > 50 || deviation_ms < -50) {
-            RCLCPP_WARN(this->get_logger(),
-                        "[LATENCY] lowstate e2e deviation %ld ms from baseline",
-                        deviation_ms);
-          }
+          // if (deviation_ms > 50 || deviation_ms < -50) {
+          //   RCLCPP_WARN(this->get_logger(),
+          //               "[LATENCY] lowstate e2e deviation %ld ms from baseline",
+          //               deviation_ms);
+          // }
         }
       }
     }
