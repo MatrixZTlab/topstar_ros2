@@ -11,3 +11,12 @@ __pycache__/
 topstar_ros2_redeploy_*.zip
 h2_points.json
 .claude/
+
+# Machine-specific network setup scripts (interface names, robot peer IPs,
+# domain IDs depend on each user's environment) — create your own from
+# docs/ROBOT_NETWORK_SETUP.md. Generic setup_local.sh / setup_default.sh
+# stay tracked.
+setup.sh
+setup_r1.sh
+setup_wired.sh
+setup_wired_r1.sh

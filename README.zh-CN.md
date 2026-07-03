@@ -28,7 +28,7 @@ topstar_ros2/
 │   ├── run_motor_plot.sh   # 运行 H2 可视化并自动设置环境
 │   ├── test_jog_commands.sh
 │   └── test_steering_stability.sh
-├── setup.sh                # 实机网络（eno1）
+├── setup.sh                # 实机网络（用户自建，不入库）
 ├── setup_local.sh          # 本机回环（lo）仿真
 ├── setup_default.sh        # ROS2 + CycloneDDS（不强制网卡）
 ├── sync_to_jqr.sh          # 同步仓库到远端机器（jqr@192.168.1.30）
@@ -96,7 +96,10 @@ colcon build
 - 包构建完成后，只需 source 上面其中一个脚本即可。
   不需要再额外执行 `source /opt/ros/...` 或 `source .../install/setup.bash`。
 
-使用 `setup.sh` 前请确认网卡名与机器一致（默认 `eno1`）。
+实机联网脚本（`setup.sh`、`setup_wired.sh` 等）中的网卡名、机器人 IP 和
+`ROS_DOMAIN_ID` 均依赖各自的机器与网络环境，因此**不纳入 git 管理**。
+请参照 [`docs/ROBOT_NETWORK_SETUP.md`](docs/ROBOT_NETWORK_SETUP.md) 中的模板
+自行创建；仓库仅自带与环境无关的 `setup_local.sh` 和 `setup_default.sh`。
 
 ---
 

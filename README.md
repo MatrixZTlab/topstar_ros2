@@ -39,9 +39,9 @@ topstar_ros2/
 │   ├── run_motor_plot.sh   # Launch H2 motor visualizer with env setup
 │   ├── test_jog_commands.sh
 │   └── test_steering_stability.sh
-├── setup_wired.sh          # Robot 2 — wired Ethernet (192.168.37.x)
-├── setup_wired_r1.sh       # Robot 1 — wired Ethernet (192.168.37.x)
-├── setup.sh                # WiFi access (machine-specific)
+├── setup_wired.sh          # Robot 2 — wired Ethernet (user-created, not tracked)
+├── setup_wired_r1.sh       # Robot 1 — wired Ethernet (user-created, not tracked)
+├── setup.sh                # WiFi access (user-created, not tracked)
 ├── setup_local.sh          # Local loopback (lo) for simulation
 ├── setup_default.sh        # ROS2 + CycloneDDS, no interface override
 └── zip_redeploy.sh         # Create clean archive for redeployment
@@ -121,9 +121,12 @@ Recommended usage:
 - Once packages are built, sourcing any setup script above is sufficient.
   No extra `source /opt/ros/...` or `source .../install/setup.bash` is needed.
 
-`setup_wired.sh` and `setup_wired_r1.sh` hardcode the wired interface as
-`enp131s0`. Edit that name to match your machine (`ip link show`) and set a
-static IP in `192.168.37.x/24` before use (see [Robot Network Setup](#robot-network-setup)).
+`setup_wired.sh`, `setup_wired_r1.sh`, and `setup.sh` are **not tracked in git** —
+their interface names, robot peer IPs, and domain IDs depend on each machine and
+network. Create your own from the templates in
+[`docs/ROBOT_NETWORK_SETUP.md`](docs/ROBOT_NETWORK_SETUP.md) (see
+[Robot Network Setup](#robot-network-setup)). Only the environment-independent
+`setup_local.sh` and `setup_default.sh` ship with the repository.
 
 ---
 
@@ -165,10 +168,12 @@ sudo nmcli connection up "Wired connection 1"
 ping 192.168.37.10   # should reach Computer A
 ```
 
-**2. Edit the wired interface name in the setup scripts:**
+**2. Create the setup scripts:**
 
-Open `setup_wired.sh` (and `setup_wired_r1.sh`) and replace `enp131s0` with your
-wired interface name (`ip link show` to find it).
+Follow [`docs/ROBOT_NETWORK_SETUP.md`](docs/ROBOT_NETWORK_SETUP.md) to create
+`setup_wired.sh` / `setup_wired_r1.sh` with your wired interface name
+(`ip link show` to find it) and the robot peer IP. These scripts are
+machine-specific and not tracked in git.
 
 **3. Source the appropriate script each session:**
 
