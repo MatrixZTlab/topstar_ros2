@@ -1,5 +1,9 @@
 string arm              # "right" or "left"
-float64[16] transform   # desired EE pose in arm-base frame (Robot_*_Hand_base_Link), row-major 4x4
+float64[16] transform   # desired EE pose in body frame (Robot_Body_Rotation_Link), row-major 4x4
+float64[16] transform_base_link # desired EE pose in base_link frame, row-major 4x4; used iff use_base_link_frame=true
+bool use_base_link_frame # if true, transform_base_link is used (composed via torso_lift/torso_pitch) instead of transform
+float64 torso_lift      # TORSO_LIFT in H1 hw convention (m), index 0; only used when use_base_link_frame=true
+float64 torso_pitch     # TORSO_PITCH in H1 hw convention (rad), index 1; only used when use_base_link_frame=true
 string method           # "placo" (default/preferred), "iiwa_ik"
 float64[7] seed_joints  # initial joints in H1 hw convention (rad)
 bool use_seed

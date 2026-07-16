@@ -107,6 +107,49 @@ _T_BODY_TO_LEFT_ARM: np.ndarray = np.array([
     [ 0.,  0.,  0.,  1.],
 ], dtype=np.float64)
 
+# Torso chain, base_link → Robot_Body_Rotation_Link ("body" frame above), from
+# Topstar.urdf joint origins:
+#   Robot_Body_Movement_Joint (TORSO_LIFT, prismatic, axis +z)
+#     origin xyz=[-0.079985, 0, 0.4155], rpy=[-pi, 0, pi]
+#   Robot_Body_Rotation_Joint (TORSO_PITCH, revolute, axis +z)
+#     origin xyz=[0.23601, 0, 0], rpy=[-pi/2, 0, 0]
+# Joint values below are the URDF/mj convention; H1 hw convention is the
+# negation for both (see joint_defs.H1_HW_TO_MJ_SCALE indices 0-1).
+_T_LIFT_ORIGIN: np.ndarray = np.array([
+    [-1.,  0.,  0., -0.079985],
+    [ 0.,  1.,  0.,  0.],
+    [ 0.,  0., -1.,  0.4155],
+    [ 0.,  0.,  0.,  1.],
+], dtype=np.float64)
+
+_T_PITCH_ORIGIN: np.ndarray = np.array([
+    [1.,  0., 0., 0.23601],
+    [0.,  0., 1., 0.],
+    [0., -1., 0., 0.],
+    [0.,  0., 0., 1.],
+], dtype=np.float64)
+
+
+def _t_base_to_body(torso_lift_hw: float, torso_pitch_hw: float) -> np.ndarray:
+    """base_link -> Robot_Body_Rotation_Link, parametrized by the torso joints.
+
+    Inputs are H1 hw convention (H1JointIndex.TORSO_LIFT / TORSO_PITCH).
+    """
+    d = -torso_lift_hw
+    theta = -torso_pitch_hw
+
+    T_lift = _T_LIFT_ORIGIN.copy()
+    T_lift[:3, 3] = _T_LIFT_ORIGIN[:3, 3] + _T_LIFT_ORIGIN[:3, :3] @ np.array([0., 0., d])
+
+    c, s = np.cos(theta), np.sin(theta)
+    Rz = np.array([[c, -s, 0.], [s, c, 0.], [0., 0., 1.]])
+    T_pitch = np.eye(4)
+    T_pitch[:3, :3] = _T_PITCH_ORIGIN[:3, :3] @ Rz
+    T_pitch[:3, 3] = _T_PITCH_ORIGIN[:3, 3]
+
+    return T_lift @ T_pitch
+
+
 # H1 arm joint indices in the 18-element hw array (little_top joint1..7)
 _RIGHT_ARM_IDX: list[int] = list(range(4, 11))   # shoulder_base, hand_1..6
 _LEFT_ARM_IDX:  list[int] = list(range(11, 18))  # shoulder_base, hand_1..6
@@ -318,8 +361,12 @@ class H1Ros2Node(Node):
                 return resp
 
             T_ee_body = T_body_to_arm @ T_ee_arm
+            T_base_to_body = _t_base_to_body(req.torso_lift, req.torso_pitch)
+            T_ee_base = T_base_to_body @ T_ee_body
+
             resp.success = True
             resp.transform = list(T_ee_body.flatten().astype(float))
+            resp.transform_base_link = list(T_ee_base.flatten().astype(float))
             resp.message = ""
         except Exception as exc:
             resp.success = False
@@ -340,7 +387,12 @@ class H1Ros2Node(Node):
             return resp
         try:
             T_body_to_arm = _T_BODY_TO_RIGHT_ARM if req.arm == 'right' else _T_BODY_TO_LEFT_ARM
-            T_target_body = np.array(req.transform, dtype=np.float64).reshape(4, 4)
+            if req.use_base_link_frame:
+                T_target_base = np.array(req.transform_base_link, dtype=np.float64).reshape(4, 4)
+                T_base_to_body = _t_base_to_body(req.torso_lift, req.torso_pitch)
+                T_target_body = np.linalg.inv(T_base_to_body) @ T_target_base
+            else:
+                T_target_body = np.array(req.transform, dtype=np.float64).reshape(4, 4)
             T_target_arm = np.linalg.inv(T_body_to_arm) @ T_target_body
             seed = np.array(req.seed_joints, dtype=np.float64) if req.use_seed else None
 

@@ -160,6 +160,98 @@ ros2 run topstar_ros2_example h1_send_velocity
 
 可通过启动参数调整状态发布频率：`state_hz:=100`。
 
+### H1 ROS2 服务
+
+| 服务 | 类型 | 说明 |
+|---|---|---|
+| `/get_arm_fk` | `topstar_hg/GetArmFK` | 正运动学 —— 关节角 → 末端位姿 |
+| `/get_arm_ik` | `topstar_hg/GetArmIK` | 逆运动学 —— 末端位姿 → 关节角 |
+| `/gpio/set_do` | `topstar_hg/SetDO` | 设置单个数字输出；阻塞直至回读确认（见 [H1 GPIO](#h1-gpio数字量-io)） |
+
+两个服务默认在 **`Robot_Body_Rotation_Link` 坐标系**（躯干上半身，两臂安装点的父坐标系）
+下表达笛卡尔位姿。该坐标系与 TORSO_LIFT、TORSO_PITCH 关节角无关 —— 无论躯干处于何种状态，
+臂安装点变换都是静态的。
+
+若需改为在 **`base_link`** 坐标系下获取（或指定目标）位姿，可在请求中附带当前的
+`torso_lift` / `torso_pitch`（H1 硬件约定）。节点会依据 URDF 关节原点，将
+`base_link → Robot_Body_Movement_Link（TORSO_LIFT，移动关节）→ Robot_Body_Rotation_Link
+（TORSO_PITCH，转动关节）` 这一链条组合起来，把躯干状态折算进变换矩阵。
+
+**参考坐标系几何关系**（取自 URDF 关节原点，躯干零位时）：
+
+| | 平移 (m) | 旋转 |
+|---|---|---|
+| Body → 右臂安装点 | `[-0.015, 0.5643, +0.1205]` | 单位阵 |
+| Body → 左臂安装点 | `[-0.015, 0.5643, −0.1205]` | `Rx(π)·Rz(π)` = `diag(−1,+1,−1)` |
+
+**`GetArmFK` 请求 / 响应：**
+
+```
+string arm              # "right" 或 "left"
+float64[7] joint_angles # 手臂关节角，H1 硬件约定（rad），硬件索引 4–10 / 11–17
+float64 torso_lift      # TORSO_LIFT，H1 硬件约定（m），硬件索引 0；默认 0.0
+float64 torso_pitch     # TORSO_PITCH，H1 硬件约定（rad），硬件索引 1；默认 0.0
+---
+bool success
+float64[16] transform            # 行主序 4×4，末端在 Robot_Body_Rotation_Link 坐标系下的位姿
+float64[16] transform_base_link  # 行主序 4×4，末端在 base_link 坐标系下的位姿（已折算 torso_lift/torso_pitch）
+string message
+```
+
+**`GetArmIK` 请求 / 响应：**
+
+```
+string arm               # "right" 或 "left"
+float64[16] transform    # 期望末端位姿，Robot_Body_Rotation_Link 坐标系，行主序 4×4
+float64[16] transform_base_link # 期望末端位姿，base_link 坐标系，行主序 4×4；仅当 use_base_link_frame=true 时生效
+bool use_base_link_frame # 为 true 时使用 transform_base_link，而非 transform
+float64 torso_lift       # TORSO_LIFT，H1 硬件约定（m）；仅当 use_base_link_frame=true 时使用
+float64 torso_pitch      # TORSO_PITCH，H1 硬件约定（rad）；仅当 use_base_link_frame=true 时使用
+string method            # "placo"（默认，优先）或 "iiwa_ik"
+float64[7] seed_joints   # 可选的初始关节猜测值，H1 硬件约定（rad）
+bool use_seed
+---
+bool success
+float64[7] joint_angles # 求解结果，H1 硬件约定（rad）
+float64 error_norm      # 解算位置在欧氏距离下的误差（m）
+string message
+```
+
+**关节顺序**（两个服务均为 7 个元素）：
+
+| 数组下标 | H1 硬件槽位 | 关节名称 |
+|---|---|---|
+| 0 | 4（右）/ 11（左） | shoulder base |
+| 1 | 5 / 12 | shoulder |
+| 2 | 6 / 13 | elbow yaw |
+| 3 | 7 / 14 | elbow |
+| 4 | 8 / 15 | wrist yaw |
+| 5 | 9 / 16 | wrist pitch |
+| 6 | 10 / 17 | wrist roll |
+
+**IK 求解器：**
+
+| `method` | 后端 | 说明 |
+|---|---|---|
+| `"placo"` | placo 优化求解器 | 优先使用；需 `sudo pip3 install placo` |
+| `"iiwa_ik"` | 阻尼最小二乘（IIWAIK） | 纯 numpy 实现，始终可用 |
+
+若请求的求解器不可用，节点会回退到已成功加载的求解器，并在 `response.message`
+中报告实际使用的方法。
+
+**演示与往返测试**（需节点已运行）：
+
+```bash
+# 针对运行中节点的在线测试（placo）
+python3 ~/topstar_ros2/example/h1_fk_ik_demo.py
+
+# 使用 IIWAIK 求解器的在线测试
+python3 ~/topstar_ros2/example/h1_fk_ik_demo.py --method iiwa_ik
+
+# 纯几何测试 —— 无需 ROS2 节点
+python3 ~/topstar_ros2/example/h1_fk_ik_demo.py --dry-run
+```
+
 ### H1 GPIO（数字量 I/O）
 
 DI/DO 以统一的 16 通道逻辑编号对外暴露，底层拆分到两台 xapi 机械臂控制器，

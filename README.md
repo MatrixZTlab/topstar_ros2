@@ -259,8 +259,15 @@ State publication rate can be overridden at launch: `state_hz:=100`.
 | `/gpio/set_do` | `topstar_hg/SetDO` | Set one digital output; blocks until readback confirms (see [H1 GPIO](#h1-gpio-digital-io)) |
 
 Both services express Cartesian poses in the **`Robot_Body_Rotation_Link` frame** (torso
-upper-body, parent of both arm mounts).  This frame is independent of TORSO_LIFT and
-TORSO_PITCH joint angles.
+upper-body, parent of both arm mounts) by default.  This frame is independent of
+TORSO_LIFT and TORSO_PITCH joint angles — the arm mount transforms are static regardless
+of torso state.
+
+To get (or target) a pose in **`base_link`** instead, pass the current `torso_lift` /
+`torso_pitch` (H1 hw convention) alongside the request. The node composes the
+`base_link → Robot_Body_Movement_Link (TORSO_LIFT, prismatic) → Robot_Body_Rotation_Link
+(TORSO_PITCH, revolute)` chain from the URDF joint origins to fold the torso state into
+the transform.
 
 **Reference frame geometry** (from URDF joint origins, zero torso config):
 
@@ -274,19 +281,26 @@ TORSO_PITCH joint angles.
 ```
 string arm              # "right" or "left"
 float64[7] joint_angles # arm joints in H1 hw convention (rad), hw indices 4–10 / 11–17
+float64 torso_lift      # TORSO_LIFT in H1 hw convention (m), hw index 0; default 0.0
+float64 torso_pitch     # TORSO_PITCH in H1 hw convention (rad), hw index 1; default 0.0
 ---
 bool success
-float64[16] transform   # row-major 4×4, EE pose in Robot_Body_Rotation_Link frame
+float64[16] transform            # row-major 4×4, EE pose in Robot_Body_Rotation_Link frame
+float64[16] transform_base_link  # row-major 4×4, EE pose in base_link frame (composes torso_lift/torso_pitch)
 string message
 ```
 
 **`GetArmIK` request / response:**
 
 ```
-string arm              # "right" or "left"
-float64[16] transform   # desired EE pose in Robot_Body_Rotation_Link frame, row-major 4×4
-string method           # "placo" (default, preferred) or "iiwa_ik"
-float64[7] seed_joints  # optional initial joint guess in H1 hw convention (rad)
+string arm               # "right" or "left"
+float64[16] transform    # desired EE pose in Robot_Body_Rotation_Link frame, row-major 4×4
+float64[16] transform_base_link # desired EE pose in base_link frame, row-major 4×4; used iff use_base_link_frame=true
+bool use_base_link_frame # if true, transform_base_link is used instead of transform
+float64 torso_lift       # TORSO_LIFT in H1 hw convention (m); only used when use_base_link_frame=true
+float64 torso_pitch      # TORSO_PITCH in H1 hw convention (rad); only used when use_base_link_frame=true
+string method            # "placo" (default, preferred) or "iiwa_ik"
+float64[7] seed_joints   # optional initial joint guess in H1 hw convention (rad)
 bool use_seed
 ---
 bool success

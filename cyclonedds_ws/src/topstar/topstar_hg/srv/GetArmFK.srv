@@ -1,6 +1,9 @@
 string arm              # "right" or "left"
 float64[7] joint_angles # arm joints in H1 hw convention (rad), indices 4-10
+float64 torso_lift      # TORSO_LIFT in H1 hw convention (m), index 0; default 0.0
+float64 torso_pitch     # TORSO_PITCH in H1 hw convention (rad), index 1; default 0.0
 ---
 bool success
-float64[16] transform   # 4x4 row-major, EE pose in Robot_Right_Hand_base_Link frame
+float64[16] transform            # 4x4 row-major, EE pose in Robot_Body_Rotation_Link frame
+float64[16] transform_base_link  # 4x4 row-major, EE pose in base_link frame (composes torso_lift/torso_pitch)
 string message
