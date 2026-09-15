@@ -3,9 +3,41 @@
 
 Run after sourcing all workspaces and launching h1_ros2_node:
     ros2 run topstar_ros2_example h1_upper_body_jog
+
+The arms and grippers are ROS2 (/lowcmd, /hand/*/cmd).  **The chassis is not.**
+The Base Jog tab used to publish a `Twist` on `/base_cmd`, which only the MuJoCo
+bridge ever listened to -- on the real robot the xapi backend drops it on the
+floor, because the base is a Seer AGV speaking its own TCP protocol on port
+19204.  Base Jog now drives that directly through `~/hrcb`, the same
+`PositionService.move_to_point_abs_realtime` call `h1_real_teleop.py`'s `BaseJog`
+and the pallet router's fine park step use.  See `SeerBaseJog` below for why it
+never waits for a motion to finish.
+
+Connecting to the chassis is not the same as being allowed to drive it.  Seer
+hands out a control lock (API 4005 `acquire_control` / 4006 `release_control`);
+whoever does not hold it gets a socket that connects, accepts the request and
+refuses every motion -- which used to show up here as an endless stream of
+"base command refused" with nothing else obviously wrong.  Base Jog now takes
+the lock on connect, retries it whenever a command is refused, gives it back on
+close, and puts an Acquire/Release button next to Connect.
+
+Environment (all optional):
+
+    H1_JOG_BASE=0              disable the chassis entirely; the tab greys out
+    H1_JOG_BASE_HOST           chassis IP           (default 192.168.31.226)
+    H1_JOG_BASE_TIMEOUT        Seer request timeout, s          (default 10.0)
+    H1_JOG_BASE_CMD_RATE       re-aim ceiling, Hz               (default 10.0)
+    H1_JOG_BASE_STOP_TIMEOUT   stop_motion timeout, s            (default 5.0)
+    H1_JOG_BASE_PUB_PORT       PUB the aimed pose for the recorder (default 0,
+                               off; 15562 is the port h1_lowstate_bridge reads)
+    H1_JOG_BASE_LOCK=0         never touch the control lock (leave it to
+                               whoever else is driving)
+    H1_JOG_BASE_NICK           lock holder name    (default h1-upper-body-jog)
+    HRCB_PATH                  where hrcb lives             (default ~/hrcb)
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
 import json
@@ -18,7 +50,6 @@ from typing import Optional
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
-from geometry_msgs.msg import Twist
 from topstar_hg.msg import LowCmd, LowState, GripperCmd, GripperState
 from topstar_api.msg import Request as ArmRequest
 
@@ -115,6 +146,404 @@ _CMD_QOS = QoSProfile(
 )
 
 
+# ── Chassis: Seer AGV, not ROS2 ───────────────────────────────────────────────
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, "") or default)
+    except ValueError:
+        print(f"[jog] {name} is not a number; using {default}")
+        return default
+
+
+_HRCB_PATH = os.path.expanduser(os.environ.get("HRCB_PATH", "~/hrcb"))
+_BASE_ENABLED = (os.environ.get("H1_JOG_BASE", "1").strip().lower()
+                 not in ("0", "no", "off", "false"))
+_BASE_HOST = os.environ.get("H1_JOG_BASE_HOST", "192.168.31.226")
+_BASE_TIMEOUT = _env_float("H1_JOG_BASE_TIMEOUT", 10.0)
+_BASE_CMD_RATE = _env_float("H1_JOG_BASE_CMD_RATE", 10.0)
+_BASE_STOP_TIMEOUT = _env_float("H1_JOG_BASE_STOP_TIMEOUT", 5.0)
+_BASE_PUB_PORT = int(_env_float("H1_JOG_BASE_PUB_PORT", 0.0))
+_BASE_LOCK = (os.environ.get("H1_JOG_BASE_LOCK", "1").strip().lower()
+              not in ("0", "no", "off", "false"))
+_BASE_NICK = os.environ.get("H1_JOG_BASE_NICK", "h1-upper-body-jog")
+_LOCK_RETRY = 2.0        # s between re-acquire attempts while commands refuse
+
+
+def body_lead_to_map(x: float, y: float, theta: float,
+                     fwd: float, left: float) -> tuple[float, float]:
+    """A body-frame lead (forward, left) as an absolute map target.
+
+    Nothing in hrcb takes a body-frame offset: every "relative" entry point adds
+    its dx/dy straight to the map pose (`move_to_point_relative_realtime` is
+    `abs_realtime(cur.x + dx, cur.y + dy)`, position_service.py:183).  Feeding a
+    forward/left lead to those makes the jog map-aligned -- correct only at map
+    heading 0, sideways at 90 deg, reversed at 180.  Rotating here instead fixes
+    it at every heading, so this panel's "Forward" means forward.
+
+    Same function, same reason, as h1_real_teleop.py.
+    """
+    c, s = math.cos(theta), math.sin(theta)
+    return x + fwd * c - left * s, y + fwd * s + left * c
+
+
+class SeerBaseJog:
+    """Press-and-hold -> a Seer target re-aimed at CMD_RATE, off the GUI thread.
+
+    Modelled on `BaseJog` in ~/lerobot/tools/h1_real_teleop.py; kept as its own
+    copy so this package stays runnable without lerobot on the path.  Two things
+    carried over from that one, both of which cost a hardware session to find:
+
+    * **It is a continuously re-aimed target, not a queue of hops.** Each cycle
+      says "go LEAD ahead of where you are NOW"; a new target overwrites the one
+      in flight.  Hold the button and the target runs away in front of the
+      chassis; release and it stops.
+    * **Nothing waits for a motion to report done.** `_wait_motion_done`
+      (seer_comm.py:846) only accepts a motion as finished if it *observed*
+      task_status RUNNING first, polling at 0.3 s; a short hop is over before
+      that samples, so the call blocks for the whole step timeout and returns
+      `success=True, reason="timeout"` -- and Seer motion tasks are serial, so
+      everything issued during that block is dropped.  `timeout=0.0` puts the
+      deadline in the past: it issues the 3055/3056 and returns.  Send failures
+      still surface; only the completion check is skipped.
+    * **The control lock is separate from the connection.** `connect()` opening
+      a socket says nothing about being allowed to move: without 4005 the
+      chassis refuses the motion, and the refusal names no cause worth reading.
+      So the lock is taken here on connect, re-tried from the worker whenever a
+      command is refused, and released on shutdown -- 4006 only ever releases
+      our own, so this cannot take the lock away from the scheduler.
+
+    The GUI thread only ever touches `command`, `set_speed`, `status` and
+    `shutdown`, none of which block on the network.
+    """
+
+    def __init__(self, host: str = _BASE_HOST, timeout: float = _BASE_TIMEOUT,
+                 cmd_rate: float = _BASE_CMD_RATE,
+                 stop_timeout: float = _BASE_STOP_TIMEOUT,
+                 pub_port: int = _BASE_PUB_PORT,
+                 hrcb_path: str = _HRCB_PATH,
+                 lock: bool = _BASE_LOCK,
+                 nick_name: str = _BASE_NICK) -> None:
+        self._host = host
+        self._timeout = timeout
+        self._cmd_rate = max(cmd_rate, 1e-6)
+        self._stop_timeout = stop_timeout
+        self._pub_port = pub_port
+        self._hrcb = hrcb_path
+        self._lock_wanted = lock
+        self._nick = nick_name
+
+        self._comm = None
+        self._pos = None
+        self._lock = threading.Lock()
+        self._cmd: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        self._speed = 0.10
+        self._turn_speed = 0.30
+        self._running = False
+        self._stop_req = threading.Event()
+        self._moving = False
+        self._issued = False          # something is in flight and needs stopping
+        self._hops = 0
+        self._last_issue: Optional[float] = None
+        self._period = 1.0 / self._cmd_rate
+        self._fail = ""
+        self._locked = False          # do WE hold the Seer control lock
+        self._lock_note = ""          # why not, if not
+        self._last_lock_try = 0.0
+        self._worker: Optional[threading.Thread] = None
+        self._stopper: Optional[threading.Thread] = None
+
+        self._pub = self._zctx = None
+
+    # ── connection (called from the GUI thread, but off a worker) ─────────
+
+    def connect(self) -> tuple[bool, str]:
+        """Open the Seer link and start the workers.  Never raises."""
+        if self.is_connected():
+            return True, "already connected"
+        try:
+            if self._hrcb not in sys.path:
+                sys.path.insert(0, self._hrcb)
+            from box_mover_communication.backends import SeerComm
+            from box_mover_functions.services import PositionService
+
+            comm = SeerComm(host=self._host, timeout=self._timeout)
+            if not comm.connect():
+                return False, f"no chassis at {self._host}:19204"
+            self._comm = comm
+            self._pos = PositionService(comm)
+        except Exception as exc:                      # ImportError, socket, ...
+            return False, f"{type(exc).__name__}: {exc}"
+
+        # Before the workers start: a held button must not race the 4005.
+        note = ""
+        if self._lock_wanted:
+            ok, note = self.acquire_control()
+            print(f"[jog] chassis control {'acquired' if ok else 'NOT acquired'}"
+                  f" — {note}")
+
+        self._open_pub()
+        self._running = True
+        self._worker = threading.Thread(target=self._loop, daemon=True)
+        self._stopper = threading.Thread(target=self._stop_loop, daemon=True)
+        self._worker.start()
+        self._stopper.start()
+        msg = f"connected to {self._host}"
+        if note:
+            msg += f"; {note}"
+        return True, msg
+
+    def is_connected(self) -> bool:
+        return self._comm is not None and self._running
+
+    def _open_pub(self) -> None:
+        """The absolute pose each hop aimed at, for the recorder.
+
+        The chassis has no /lowcmd equivalent -- nothing on the wire says where
+        it was told to go, only where it is -- so h1_lowstate_bridge.py reads
+        this to record a base ACTION rather than a copy of the measured pose.
+        Off by default here: during an episode it is h1_real_teleop that owns
+        the port, and two publishers cannot bind it.
+        """
+        if not self._pub_port:
+            return
+        try:
+            import zmq
+            self._zctx = zmq.Context()
+            self._pub = self._zctx.socket(zmq.PUB)
+            self._pub.bind(f"tcp://*:{self._pub_port}")
+        except Exception as exc:
+            print(f"[jog] base target PUB on {self._pub_port} unavailable: {exc}")
+            self._pub = self._zctx = None
+
+    # ── control lock (Seer 4005/4006/1060) ───────────────────────────────
+
+    def holds_control(self) -> bool:
+        return self._locked
+
+    def _lock_owner(self) -> str:
+        """Who holds the lock right now, best effort; '' when unknown."""
+        try:
+            r = self._comm.get_lock_status()
+        except Exception:
+            return ""
+        d = (r.data or {}) if getattr(r, "success", False) else {}
+        if not d:
+            return ""
+        if not d.get("locked"):
+            return "nobody"
+        return str(d.get("nick_name") or d.get("ip") or "?")
+
+    def acquire_control(self, force: bool = False) -> tuple[bool, str]:
+        """Take the chassis control lock (4005).  Blocks on the socket; never raises.
+
+        Fails when the scheduler or another client already holds it, and then
+        says who -- which is the one thing the refusal on the motion command
+        never tells you.
+        """
+        if self._comm is None:
+            return False, "not connected"
+        if self._locked and not force:
+            return True, f"already held as {self._nick}"
+        self._last_lock_try = time.monotonic()
+        try:
+            r = self._comm.acquire_control(nick_name=self._nick)
+        except Exception as exc:
+            self._locked = False
+            self._lock_note = f"{type(exc).__name__}: {exc}"
+            return False, self._lock_note
+        if getattr(r, "success", False):
+            self._locked = True
+            self._lock_note = ""
+            return True, f"held as {self._nick}"
+        self._locked = False
+        owner = self._lock_owner()
+        reason = getattr(r, "error_msg", "") or "refused"
+        self._lock_note = reason + (f" (held by {owner})" if owner else "")
+        return False, self._lock_note
+
+    def release_control(self) -> tuple[bool, str]:
+        """Give the lock back (4006).  Only ever releases our own."""
+        if self._comm is None:
+            return False, "not connected"
+        if not self._locked:
+            return True, "not held"
+        try:
+            r = self._comm.release_control()
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        if not getattr(r, "success", False):
+            return False, getattr(r, "error_msg", "") or "release refused"
+        self._locked = False
+        self._lock_note = ""
+        return True, "released"
+
+    # ── GUI thread side (never blocks) ───────────────────────────────────
+
+    def command(self, dx: float, dy: float, dtheta: float) -> None:
+        """Body-frame lead to aim at: +x forward, +y left, +yaw CCW, in m/rad."""
+        moved = any(abs(v) > 1e-9 for v in (dx, dy, dtheta))
+        with self._lock:
+            was = any(abs(v) > 1e-9 for v in self._cmd)
+            self._cmd = (dx, dy, dtheta)
+        if was and not moved:
+            self._stop_req.set()
+
+    def set_speed(self, speed: float, turn_speed: float) -> None:
+        with self._lock:
+            self._speed = float(speed)
+            self._turn_speed = float(turn_speed)
+
+    def stop_now(self) -> None:
+        """Zero the aim and stop whatever is in flight, held button or not."""
+        self.command(0.0, 0.0, 0.0)
+        self._issued = True
+        self._stop_req.set()
+
+    def status(self) -> str:
+        if not self.is_connected():
+            return "not connected"
+        with self._lock:
+            cmd = self._cmd
+        if self._lock_wanted and not self._locked:
+            return f"NO CONTROL — {self._lock_note or 'lock not held'}"
+        if self._fail:
+            return f"FAIL {self._fail}"
+        if self._moving:
+            return (f"aim {self._hops} ({cmd[0]:+.3f},{cmd[1]:+.3f},{cmd[2]:+.3f}) "
+                    f"{1.0 / max(self._period, 1e-6):.0f}Hz")
+        return f"idle ({self._hops} sent)"
+
+    # ── worker threads ───────────────────────────────────────────────────
+
+    def _read_pose(self) -> Optional[tuple[float, float, float]]:
+        """Live (x, y, theta) in the map, or None.
+
+        Same fallbacks PositionService._read_pose uses: `theta` is spelled
+        `angle` on some replies, and get_location can come back empty while the
+        chassis is re-localising.
+        """
+        r = self._comm.get_location()
+        d = r.data if r.success else None
+        if not d:
+            return None
+        return (float(d.get("x", 0.0)), float(d.get("y", 0.0)),
+                float(d.get("theta", d.get("angle", 0.0))))
+
+    def _loop(self) -> None:
+        """Re-aim while a button is held.  Never waits for arrival."""
+        while self._running:
+            with self._lock:
+                dx, dy, dtheta = self._cmd
+                speed, turn_speed = self._speed, self._turn_speed
+            if not any(abs(v) > 1e-9 for v in (dx, dy, dtheta)):
+                self._moving = False
+                self._last_issue = None
+                time.sleep(0.02)
+                continue
+            self._moving = True
+            t0 = time.monotonic()
+            try:
+                # Aim in the ROBOT's frame: read the pose and compose the target
+                # by hand, because the _relative_ entry point would add dx/dy to
+                # the map pose instead (see body_lead_to_map).  No extra round
+                # trip -- the relative call reads the pose too.
+                cur = self._read_pose()
+                if cur is None:
+                    r = {"success": False, "reason": "no pose from the chassis"}
+                else:
+                    tx, ty = body_lead_to_map(cur[0], cur[1], cur[2], dx, dy)
+                    r = self._pos.move_to_point_abs_realtime(
+                        tx, ty, cur[2] + dtheta, mode=1, speed=speed,
+                        turn_speed=turn_speed, timeout=0.0)
+            except Exception as exc:
+                # A dead socket must not kill the panel: the arms may be holding
+                # a box and still need to respond.
+                r = {"success": False, "reason": repr(exc)}
+            if r.get("success"):
+                self._hops += 1
+                self._issued = True
+                self._fail = ""
+                self._publish(r)
+                if self._last_issue is not None:
+                    self._period = t0 - self._last_issue   # what we achieved
+                self._last_issue = t0
+                # A ceiling on how hard the chassis controller gets hammered,
+                # not the loop's speed: the cycle is already ~3 TCP round trips.
+                time.sleep(max(0.0, 1.0 / self._cmd_rate - (time.monotonic() - t0)))
+            else:
+                # Refused (alarm, blocked, lost localisation): say so and back
+                # off.  Re-issuing ten times a second would bury the reason.
+                reason = str(r.get("reason", "")) or "refused"
+                if reason != self._fail:
+                    print(f"[jog] base command refused — {reason}")
+                self._fail = reason
+                # By far the commonest cause: the lock was never taken, or the
+                # scheduler took it back mid-session.  Nothing about the socket
+                # looks wrong, so retry the 4005 here -- at the back-off rate,
+                # never at CMD_RATE.
+                if (self._lock_wanted and not self._locked
+                        and time.monotonic() - self._last_lock_try > _LOCK_RETRY):
+                    ok, note = self.acquire_control()
+                    print(f"[jog] re-acquire control {'ok' if ok else 'FAILED'}"
+                          f" — {note}")
+                time.sleep(0.5)
+
+    def _stop_loop(self) -> None:
+        """Stop on release.  The last target is still one LEAD ahead.
+
+        Gated on `_issued`, not on the worker being mid-call: by the time this
+        wakes, the worker has usually already seen the zero command and gone
+        idle, and skipping the stop then would let the chassis coast the rest of
+        the way to a target the operator has let go of.
+        """
+        while self._running:
+            if not self._stop_req.wait(0.1):
+                continue
+            self._stop_req.clear()
+            if not self._issued:
+                continue
+            self._issued = False
+            with contextlib.suppress(Exception):
+                self._comm.stop_motion(timeout=self._stop_timeout)
+
+    def _publish(self, r: dict) -> None:
+        if self._pub is None or not isinstance(r.get("target"), dict):
+            return
+        t = r["target"]
+        with contextlib.suppress(Exception):
+            self._pub.send_json({"t": time.time(), "hop": self._hops,
+                                 "x": float(t["x"]), "y": float(t["y"]),
+                                 "theta": float(t["theta"]),
+                                 "issued": r.get("issued", {})})
+
+    def shutdown(self) -> None:
+        if self._comm is None:
+            return
+        self.command(0.0, 0.0, 0.0)
+        self._running = False
+        self._stop_req.set()
+        for th in (self._worker, self._stopper):
+            if th is not None:
+                th.join(timeout=1.0)
+        with contextlib.suppress(Exception):
+            self._comm.stop_motion(timeout=self._stop_timeout)
+        # Release before the socket goes: a lock left held blocks the next
+        # client (the pallet router, h1_real_teleop) as surely as the scheduler.
+        if self._locked:
+            with contextlib.suppress(Exception):
+                self._comm.release_control()
+            self._locked = False
+        with contextlib.suppress(Exception):
+            self._comm.disconnect()
+        self._comm = self._pos = None
+        if self._pub is not None:
+            with contextlib.suppress(Exception):
+                self._pub.close(linger=0)
+                self._zctx.term()
+            self._pub = self._zctx = None
+
+
 # ── ROS2 bridge (lives in GUI thread; node spins in daemon thread) ─────────────
 
 class RosBridge(QObject):
@@ -133,9 +562,6 @@ class RosBridge(QObject):
         self._gripper_pos: list[float] = [0.0, 0.0]  # [robot0 (right), robot1 (left)]
         self._enabled: bool = False
         self._state_received: bool = False
-        self._base_vx: float = 0.0
-        self._base_vy: float = 0.0
-        self._base_wz: float = 0.0
         self._last_state_t: float = 0.0
         self._joint_hold_until: float = 0.0   # suppress LowCmd joints during timed move
         self._node: Optional[_JogNode] = None
@@ -186,16 +612,6 @@ class RosBridge(QObject):
         with self._lock:
             return self._enabled
 
-    def set_base_cmd(self, vx: float, vy: float, wz: float) -> None:
-        with self._lock:
-            self._base_vx = float(vx)
-            self._base_vy = float(vy)
-            self._base_wz = float(wz)
-
-    def get_base_cmd(self) -> tuple[float, float, float]:
-        with self._lock:
-            return self._base_vx, self._base_vy, self._base_wz
-
     def last_state_age(self) -> float:
         """Seconds since last LowState was received; inf if never."""
         with self._lock:
@@ -232,20 +648,14 @@ class RosBridge(QObject):
 
 class _JogNode(Node):
     _HZ = 50
-    _LIN_ACCEL = 0.8   # m/s^2
-    _LIN_DECEL = 1.2   # m/s^2
-    _ANG_ACCEL = 1.5   # rad/s^2
-    _ANG_DECEL = 2.0   # rad/s^2
 
     def __init__(self, bridge: RosBridge) -> None:
         super().__init__('h1_upper_body_jog')
         self._bridge = bridge
-        self._cmd_vx = 0.0
-        self._cmd_vy = 0.0
-        self._cmd_wz = 0.0
         self._req_counter: int = 0
         self._pub = self.create_publisher(LowCmd, '/lowcmd', _CMD_QOS)
-        self._base_pub = self.create_publisher(Twist, '/base_cmd', _CMD_QOS)
+        # No /base_cmd publisher: the chassis is a Seer AGV on its own TCP
+        # protocol and never listened to that topic.  See SeerBaseJog.
         self._arm_req_pub = self.create_publisher(ArmRequest, '/api/arm/request', _CMD_QOS)
         self._gripper_right_pub = self.create_publisher(GripperCmd, '/hand/right/cmd', _CMD_QOS)
         self._gripper_left_pub = self.create_publisher(GripperCmd, '/hand/left/cmd', _CMD_QOS)
@@ -268,22 +678,6 @@ class _JogNode(Node):
         msg.parameter = json.dumps({"joints": joints, "duration": duration})
         self._arm_req_pub.publish(msg)
 
-    @staticmethod
-    def _step_toward(current: float, target: float, accel_step: float, decel_step: float) -> float:
-        if current == target:
-            return current
-
-        same_direction = (current == 0.0) or (target == 0.0) or ((current > 0.0) == (target > 0.0))
-        speeding_up = same_direction and (abs(target) > abs(current))
-        step = accel_step if speeding_up else decel_step
-
-        delta = target - current
-        if delta > step:
-            return current + step
-        if delta < -step:
-            return current - step
-        return target
-
     def _on_state(self, msg: LowState) -> None:
         positions = [_wire_to_hw(i, msg.motor_state[i].q) for i in range(18)]
         self._bridge._record_state(positions)
@@ -294,22 +688,6 @@ class _JogNode(Node):
         self._bridge._record_gripper_state(gripper)
 
     def _publish(self) -> None:
-        target_vx, target_vy, target_wz = self._bridge.get_base_cmd()
-        lin_accel_step = self._LIN_ACCEL / self._HZ
-        lin_decel_step = self._LIN_DECEL / self._HZ
-        ang_accel_step = self._ANG_ACCEL / self._HZ
-        ang_decel_step = self._ANG_DECEL / self._HZ
-
-        self._cmd_vx = self._step_toward(self._cmd_vx, target_vx, lin_accel_step, lin_decel_step)
-        self._cmd_vy = self._step_toward(self._cmd_vy, target_vy, lin_accel_step, lin_decel_step)
-        self._cmd_wz = self._step_toward(self._cmd_wz, target_wz, ang_accel_step, ang_decel_step)
-
-        twist = Twist()
-        twist.linear.x = self._cmd_vx
-        twist.linear.y = self._cmd_vy
-        twist.angular.z = self._cmd_wz
-        self._base_pub.publish(twist)
-
         gripper = self._bridge.get_gripper_pos()
         for arm_idx, pub in enumerate([self._gripper_right_pub, self._gripper_left_pub]):
             gc = GripperCmd()
@@ -779,9 +1157,14 @@ class JogWindow(QMainWindow):
         self,
         bridge: RosBridge,
         gripper_cfg: dict | None = None,
+        base: Optional[SeerBaseJog] = None,
     ) -> None:
         super().__init__()
         self._bridge = bridge
+        self._base = base
+        self._base_connecting = False
+        self._base_connect_failure = ""
+        self._base_locking = False
         self._gripper_cfg = gripper_cfg or {}
         self._rows: list[Optional[JointRow]] = [None] * 18
         self._gripper_btns: list[Optional[QPushButton]] = [None, None]
@@ -809,6 +1192,10 @@ class JogWindow(QMainWindow):
         self._poll.timeout.connect(self._update_status)
         self._poll.start(400)
         self._update_status()
+
+        # Off a worker: a powered-down chassis must not hold the window closed.
+        if self._base is not None:
+            self._connect_base()
 
     # ── Builders ───────────────────────────────────────────────────────────
 
@@ -882,10 +1269,19 @@ class JogWindow(QMainWindow):
         root.setSpacing(4)
         root.setAlignment(Qt.AlignTop)
 
-        title = QLabel("Base Jog (press and hold)")
+        title = QLabel("Base Jog — Seer chassis (press and hold)")
         title.setFont(QFont("Arial", 8, QFont.Bold))
         title.setFixedHeight(18)
         root.addWidget(title)
+
+        hint = QLabel(
+            "Each press aims at a target one LEAD ahead of where the chassis is "
+            "now, re-aimed while held; releasing stops it.  Needs Publishing "
+            "ENABLED."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#555; border:none;")
+        root.addWidget(hint)
 
         speed_row = QHBoxLayout()
         speed_row.setSpacing(6)
@@ -894,23 +1290,88 @@ class JogWindow(QMainWindow):
         speed_row.addWidget(QLabel("Speed:"))
 
         self._base_speed_slider = QSlider(Qt.Horizontal)
-        self._base_speed_slider.setRange(5, 100)
-        self._base_speed_slider.setValue(30)
+        self._base_speed_slider.setRange(2, 60)   # 0.02 .. 0.60 m/s
+        self._base_speed_slider.setValue(10)      # h1_real_teleop's default
         self._base_speed_slider.setSingleStep(1)
         self._base_speed_slider.setPageStep(5)
         self._base_speed_slider.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        self._base_speed_slider.setFixedWidth(260)
+        self._base_speed_slider.setFixedWidth(200)
         self._base_speed_slider.setFixedHeight(16)
         self._base_speed_slider.valueChanged.connect(self._on_base_speed_changed)
         speed_row.addWidget(self._base_speed_slider)
 
         self._base_speed_lbl = QLabel()
-        self._base_speed_lbl.setFixedWidth(96)
+        self._base_speed_lbl.setFixedWidth(70)
         self._base_speed_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         speed_row.addWidget(self._base_speed_lbl)
+
+        speed_row.addWidget(QLabel("  Turn:"))
+        self._base_turn_speed_spin = QDoubleSpinBox()
+        self._base_turn_speed_spin.setRange(0.05, 1.00)
+        self._base_turn_speed_spin.setSingleStep(0.05)
+        self._base_turn_speed_spin.setDecimals(2)
+        self._base_turn_speed_spin.setValue(0.30)
+        self._base_turn_speed_spin.setSuffix(" rad/s")
+        self._base_turn_speed_spin.setFixedWidth(100)
+        self._base_turn_speed_spin.valueChanged.connect(self._on_base_speed_changed)
+        speed_row.addWidget(self._base_turn_speed_spin)
         speed_row.addStretch()
 
         root.addLayout(speed_row)
+
+        lead_row = QHBoxLayout()
+        lead_row.setSpacing(6)
+        lead_row.setContentsMargins(0, 0, 0, 0)
+        lead_row.addStretch()
+        lead_row.addWidget(QLabel("Lead:"))
+        self._base_lead_spin = QDoubleSpinBox()
+        self._base_lead_spin.setRange(0.005, 0.500)
+        self._base_lead_spin.setSingleStep(0.005)
+        self._base_lead_spin.setDecimals(3)
+        self._base_lead_spin.setValue(0.050)
+        self._base_lead_spin.setSuffix(" m")
+        self._base_lead_spin.setFixedWidth(100)
+        lead_row.addWidget(self._base_lead_spin)
+
+        lead_row.addWidget(QLabel("  Turn lead:"))
+        self._base_turn_lead_spin = QDoubleSpinBox()
+        self._base_turn_lead_spin.setRange(0.5, 30.0)
+        self._base_turn_lead_spin.setSingleStep(0.5)
+        self._base_turn_lead_spin.setDecimals(1)
+        self._base_turn_lead_spin.setValue(3.0)
+        self._base_turn_lead_spin.setSuffix(" °")
+        self._base_turn_lead_spin.setFixedWidth(100)
+        lead_row.addWidget(self._base_turn_lead_spin)
+        lead_row.addStretch()
+        root.addLayout(lead_row)
+
+        status_row = QHBoxLayout()
+        status_row.setSpacing(6)
+        status_row.setContentsMargins(0, 0, 0, 0)
+        status_row.addStretch()
+        self._base_status_lbl = QLabel("● chassis: —")
+        self._base_status_lbl.setFont(QFont("Monospace", 8))
+        self._base_status_lbl.setStyleSheet("border:none;")
+        status_row.addWidget(self._base_status_lbl)
+        self._base_connect_btn = QPushButton("Connect")
+        self._base_connect_btn.setFixedWidth(90)
+        self._base_connect_btn.setFixedHeight(24)
+        self._base_connect_btn.setStyleSheet("QPushButton{border-radius:4px;}")
+        self._base_connect_btn.clicked.connect(self._connect_base)
+        status_row.addWidget(self._base_connect_btn)
+        self._base_lock_btn = QPushButton("Acquire")
+        self._base_lock_btn.setFixedWidth(90)
+        self._base_lock_btn.setFixedHeight(24)
+        self._base_lock_btn.setStyleSheet("QPushButton{border-radius:4px;}")
+        self._base_lock_btn.setToolTip(
+            "Seer control lock (4005/4006).  The chassis refuses every motion "
+            "command unless this client holds it; it is taken automatically on "
+            "connect and given back on close.")
+        self._base_lock_btn.setEnabled(False)
+        self._base_lock_btn.clicked.connect(self._toggle_base_lock)
+        status_row.addWidget(self._base_lock_btn)
+        status_row.addStretch()
+        root.addLayout(status_row)
 
         grid = QVBoxLayout()
         grid.setSpacing(6)
@@ -953,24 +1414,47 @@ class JogWindow(QMainWindow):
             btn.pressed.connect(lambda k=key, d=direction: self._on_base_hold_pressed(k, d))
             btn.released.connect(lambda k=key: self._on_base_hold_released(k))
         else:
-            btn.clicked.connect(lambda: self._set_base_jog(None, (0.0, 0.0, 0.0)))
+            btn.setStyleSheet("QPushButton{border-radius:4px;background:#ffcdd2;}")
+            btn.clicked.connect(self._stop_base)
         return btn
+
+    # ── base jog ───────────────────────────────────────────────────────────
+    #
+    # `direction` is a UNIT body-frame direction (+x forward, +y left, +yaw
+    # CCW); the lead spinboxes turn it into the metres/radians actually aimed
+    # at, and the speed controls only say how fast the chassis covers it.  That
+    # split is the whole difference from the old /base_cmd Twist, where the
+    # slider was a velocity and the button press was a stream.
 
     def _base_speed(self) -> float:
         return self._base_speed_slider.value() / 100.0
 
-    def _refresh_base_speed_label(self) -> None:
-        speed = self._base_speed()
-        self._base_speed_lbl.setText(f"{speed:.2f} m/s, rad/s")
+    def _base_turn_speed(self) -> float:
+        return self._base_turn_speed_spin.value()
 
-    def _on_base_speed_changed(self, _value: int) -> None:
+    def _refresh_base_speed_label(self) -> None:
+        self._base_speed_lbl.setText(f"{self._base_speed():.2f} m/s")
+
+    def _on_base_speed_changed(self, _value=None) -> None:
         self._refresh_base_speed_label()
-        if self._active_base_jog_key is not None:
-            self._apply_base_cmd(self._active_base_dir)
+        if self._base is not None:
+            self._base.set_speed(self._base_speed(), self._base_turn_speed())
 
     def _apply_base_cmd(self, direction: tuple[float, float, float]) -> None:
-        speed = self._base_speed()
-        self._bridge.set_base_cmd(direction[0] * speed, direction[1] * speed, direction[2] * speed)
+        if self._base is None:
+            return
+        if not self._base.is_connected():
+            self._base_status_lbl.setText("● chassis: not connected")
+            return
+        if not self._bridge.is_enabled():
+            # Same gate the arms are behind: a red button means nothing moves.
+            self._base_status_lbl.setText("● chassis: enable publishing first")
+            return
+        self._base.set_speed(self._base_speed(), self._base_turn_speed())
+        lead = self._base_lead_spin.value()
+        turn_lead = math.radians(self._base_turn_lead_spin.value())
+        self._base.command(direction[0] * lead, direction[1] * lead,
+                           direction[2] * turn_lead)
 
     def _set_base_jog(self, key: Optional[str], direction: tuple[float, float, float]) -> None:
         self._active_base_jog_key = key
@@ -982,7 +1466,67 @@ class JogWindow(QMainWindow):
 
     def _on_base_hold_released(self, key: str) -> None:
         if self._active_base_jog_key == key:
-            self._set_base_jog(None, (0.0, 0.0, 0.0))
+            self._active_base_jog_key = None
+            self._active_base_dir = (0.0, 0.0, 0.0)
+            if self._base is not None:
+                self._base.command(0.0, 0.0, 0.0)   # -> stop_motion
+
+    def _stop_base(self) -> None:
+        """The Stop button: kill the aim and whatever is still in flight."""
+        self._active_base_jog_key = None
+        self._active_base_dir = (0.0, 0.0, 0.0)
+        if self._base is not None:
+            self._base.stop_now()
+
+    def _connect_base(self) -> None:
+        """Open the Seer link without blocking the GUI on a dead socket."""
+        if self._base is None or self._base_connecting:
+            return
+        if self._base.is_connected():
+            self._base_status_lbl.setText("● chassis: " + self._base.status())
+            return
+        self._base_connecting = True
+        self._base_connect_btn.setEnabled(False)
+        self._base_status_lbl.setText("● chassis: connecting…")
+
+        def work() -> None:
+            ok, msg = self._base.connect()
+            print(f"[jog] chassis {'up' if ok else 'unavailable'} — {msg}")
+            self._base_connecting = False
+            if ok:
+                self._base.set_speed(self._base_speed(), self._base_turn_speed())
+            else:
+                self._base_connect_failure = msg
+
+        self._base_connect_failure = ""
+        threading.Thread(target=work, daemon=True).start()
+
+    def _toggle_base_lock(self) -> None:
+        """Take the chassis control lock, or hand it back if we hold it.
+
+        Off the GUI thread for the same reason Connect is: it is a Seer request
+        and the chassis can be slow to answer one.
+        """
+        if self._base is None or self._base_locking:
+            return
+        if not self._base.is_connected():
+            self._base_status_lbl.setText("● chassis: not connected")
+            return
+        release = self._base.holds_control()
+        self._base_locking = True
+        self._base_lock_btn.setEnabled(False)
+
+        def work() -> None:
+            try:
+                ok, msg = (self._base.release_control() if release
+                           else self._base.acquire_control())
+                verb = "release" if release else "acquire"
+                print(f"[jog] chassis control {verb} "
+                      f"{'ok' if ok else 'FAILED'} — {msg}")
+            finally:
+                self._base_locking = False
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _on_gripper_toggled(self, arm_idx: int, checked: bool) -> None:
         self._gripper_user_interacted[arm_idx] = True  # user has explicit control; stop feedback override
@@ -1109,6 +1653,8 @@ class JogWindow(QMainWindow):
             self._enable_btn.setText("  Publishing ENABLED — click to disable")
         else:
             self._enable_btn.setText("  Disabled — click to enable publishing")
+            # Disabling mid-drive has to stop the chassis too, not just the arms.
+            self._stop_base()
 
     def _home_all(self) -> None:
         for row in self._rows:
@@ -1127,10 +1673,37 @@ class JogWindow(QMainWindow):
         else:
             self._state_lbl.setText("● no state received")
             self._state_lbl.setStyleSheet("color:red;")
+        self._update_base_status()
+
+    def _update_base_status(self) -> None:
+        if self._base is None:
+            self._base_status_lbl.setText("● chassis: disabled (H1_JOG_BASE=0)")
+            self._base_status_lbl.setStyleSheet("color:gray; border:none;")
+            self._base_connect_btn.setEnabled(False)
+            self._base_lock_btn.setEnabled(False)
+            return
+        if self._base_connecting:
+            return
+        connected = self._base.is_connected()
+        self._base_connect_btn.setEnabled(not connected)
+        held = connected and self._base.holds_control()
+        self._base_lock_btn.setText("Release" if held else "Acquire")
+        self._base_lock_btn.setEnabled(connected and not self._base_locking)
+        if not connected:
+            self._base_status_lbl.setText(
+                "● chassis: " + (self._base_connect_failure or "not connected"))
+            self._base_status_lbl.setStyleSheet("color:red; border:none;")
+            return
+        text = self._base.status()
+        colour = ("darkorange" if text.startswith(("FAIL", "NO CONTROL"))
+                  else "green")
+        self._base_status_lbl.setText("● chassis: " + text)
+        self._base_status_lbl.setStyleSheet(f"color:{colour}; border:none;")
 
     def closeEvent(self, event) -> None:
         self._bridge.set_enabled(False)
-        self._bridge.set_base_cmd(0.0, 0.0, 0.0)
+        if self._base is not None:
+            self._base.shutdown()   # stop_motion, then drop the Seer socket
         self._bridge.stop()
         event.accept()
 
@@ -1185,10 +1758,23 @@ def main(args=None) -> None:
         "robot1": bool((robot_config or {}).get("robot1", {}).get("gripper_enabled", False)),
     }
 
-    window = JogWindow(bridge, gripper_cfg=gripper_cfg)
+    base: Optional[SeerBaseJog] = None
+    if _BASE_ENABLED:
+        base = SeerBaseJog()
+        print(f"[jog] chassis: Seer at {_BASE_HOST}, re-aim {_BASE_CMD_RATE:.0f} Hz"
+              + (f", target PUB on {_BASE_PUB_PORT}" if _BASE_PUB_PORT else ""))
+    else:
+        print("[jog] H1_JOG_BASE=0 — chassis control disabled.")
+
+    window = JogWindow(bridge, gripper_cfg=gripper_cfg, base=base)
     window.show()
 
-    sys.exit(app.exec())
+    try:
+        rc = app.exec()
+    finally:
+        if base is not None:
+            base.shutdown()   # also covers quitting without closing the window
+    sys.exit(rc)
 
 
 if __name__ == "__main__":
