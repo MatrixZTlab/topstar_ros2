@@ -334,6 +334,19 @@ class SeerBaseJog:
             return "nobody"
         return str(d.get("nick_name") or d.get("ip") or "?")
 
+    def _control_lost(self, reason: str) -> bool:
+        """Did a refusal come from someone else taking the lock off us?
+
+        `_locked` only records that OUR 4005 succeeded; nothing announces it
+        when another client (RoboShop, the scheduler, the pallet router)
+        preempts it afterwards.  Seer usually says so in the refusal ("control
+        is preempted"); for any other wording 1060 names the holder.  An owner
+        that cannot be read is not evidence either way, so the flag stays.
+        """
+        if "preempt" in reason.lower():
+            return True
+        return self._lock_owner() not in ("", self._nick)
+
     def acquire_control(self, force: bool = False) -> tuple[bool, str]:
         """Take the chassis control lock (4005).  Blocks on the socket; never raises.
 
@@ -479,9 +492,16 @@ class SeerBaseJog:
                     print(f"[jog] base command refused — {reason}")
                 self._fail = reason
                 # By far the commonest cause: the lock was never taken, or the
-                # scheduler took it back mid-session.  Nothing about the socket
-                # looks wrong, so retry the 4005 here -- at the back-off rate,
-                # never at CMD_RATE.
+                # scheduler took it back mid-session.  The second leaves
+                # `_locked` True, so ask first -- otherwise the retry below
+                # never fires and the panel sits on FAIL with "Release" showing.
+                if (self._lock_wanted and self._locked
+                        and self._control_lost(reason)):
+                    self._locked = False
+                    self._lock_note = "preempted by another client"
+                    print(f"[jog] chassis control lost — {self._lock_note}")
+                # Nothing about the socket looks wrong, so retry the 4005 here
+                # -- at the back-off rate, never at CMD_RATE.
                 if (self._lock_wanted and not self._locked
                         and time.monotonic() - self._last_lock_try > _LOCK_RETRY):
                     ok, note = self.acquire_control()

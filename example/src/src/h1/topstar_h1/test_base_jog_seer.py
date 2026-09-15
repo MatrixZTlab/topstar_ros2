@@ -30,9 +30,14 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 
 # ── fakes ────────────────────────────────────────────────────────────────────
 
+#: The lock holder name every test jog connects as.  Passed explicitly so an
+#: H1_JOG_BASE_NICK / H1_JOG_BASE_LOCK in the shell cannot change the tests.
+NICK = "h1-upper-body-jog-test"
+
+
 class _Reply:
-    def __init__(self, data, success=True):
-        self.success, self.data = success, data
+    def __init__(self, data, success=True, error_msg=""):
+        self.success, self.data, self.error_msg = success, data, error_msg
 
 
 class _FakeComm:
@@ -45,6 +50,11 @@ class _FakeComm:
         self.stops = 0
         self.connected = False
         self.pose = [0.0, 0.0, self.THETA]
+        # Seer control lock (4005/4006/1060): one holder, by nick name.
+        self.holder = None
+        self.refuse_acquire = False   # what the holder refusing to yield looks like
+        self.acquires = 0
+        self.releases = 0
 
     def connect(self):
         self.connected = True
@@ -60,6 +70,22 @@ class _FakeComm:
     def stop_motion(self, timeout=10.0):
         self.stops += 1
 
+    def acquire_control(self, nick_name="srd-seer-mizhan"):
+        self.acquires += 1
+        if self.refuse_acquire:
+            return _Reply(None, success=False, error_msg="lock refused")
+        self.holder = nick_name
+        return _Reply({"locked": True, "nick_name": nick_name})
+
+    def release_control(self):
+        self.releases += 1
+        self.holder = None
+        return _Reply({"locked": False})
+
+    def get_lock_status(self):
+        return _Reply({"locked": self.holder is not None,
+                       "nick_name": self.holder or "", "ip": "127.0.0.1"})
+
 
 class _FakePos:
     def __init__(self, comm):
@@ -67,9 +93,17 @@ class _FakePos:
         self.calls = []
         self.timeouts = []
         self.speeds = []
+        # What the chassis says when someone else holds the lock -- verbatim
+        # from the 2026-09-15 session -- and an optional non-lock refusal.
+        self.refusal = "平移失败: control is preempted..., can't execute any standalone operation"
+        self.alarm = ""
 
     def move_to_point_abs_realtime(self, x, y, theta, timeout=None,
                                    speed=None, turn_speed=None, **_kw):
+        if self._comm.holder != NICK:
+            return {"success": False, "reason": self.refusal}
+        if self.alarm:
+            return {"success": False, "reason": self.alarm}
         self.calls.append((x, y, theta))
         self.timeouts.append(timeout)
         self.speeds.append((speed, turn_speed))
@@ -158,7 +192,19 @@ def _jog(**kw):
     kw.setdefault("cmd_rate", 10.0)
     kw.setdefault("stop_timeout", 1.0)
     kw.setdefault("pub_port", 0)
+    kw.setdefault("lock", True)
+    kw.setdefault("nick_name", NICK)
     return jog_mod.SeerBaseJog(**kw)
+
+
+def _wait(cond, timeout=2.0):
+    """Poll `cond` until it holds or `timeout` passes; the worker is a thread."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return cond()
 
 
 # ── body_lead_to_map ─────────────────────────────────────────────────────────
@@ -276,6 +322,80 @@ class TestSeerBaseJog(unittest.TestCase):
         self.assertGreaterEqual(comm.stops, 1)
         self.assertFalse(comm.connected)
         self.assertFalse(self.jog.is_connected())
+
+
+class TestControlLock(unittest.TestCase):
+    """The 4005 lock: taken on connect, given back on close, and taken back
+    when another client preempts it mid-session."""
+
+    def setUp(self):
+        # The worker reads the module global at every refusal; 2 s would make
+        # each of these tests wait out the real back-off.
+        self._retry = jog_mod._LOCK_RETRY
+        jog_mod._LOCK_RETRY = 0.1
+        self.jog = _jog()
+        ok, msg = self.jog.connect()
+        self.assertTrue(ok, msg)
+        self.comm = self.jog._comm
+
+    def tearDown(self):
+        self.jog.shutdown()
+        jog_mod._LOCK_RETRY = self._retry
+
+    def test_connect_takes_control(self):
+        self.assertTrue(self.jog.holds_control())
+        self.assertEqual(self.comm.holder, NICK)
+        self.assertIn("idle", self.jog.status())
+
+    def test_shutdown_gives_control_back(self):
+        comm = self.comm
+        self.jog.shutdown()
+        self.assertEqual(comm.releases, 1)
+        self.assertIsNone(comm.holder)
+
+    def test_preempted_mid_jog_takes_control_back(self):
+        """2026-09-15: 'control is preempted' arrived with `_locked` still True,
+        which skipped the retry and left the panel on FAIL for good."""
+        self.jog.command(LEAD, 0.0, 0.0)
+        self.assertTrue(_wait(lambda: len(self.jog._pos.calls) >= 1))
+        self.comm.holder = "this"                     # something on the chassis
+        self.assertTrue(_wait(lambda: self.comm.holder == NICK),
+                        "should take control back after a preemption")
+        n = len(self.jog._pos.calls)
+        self.assertTrue(_wait(lambda: len(self.jog._pos.calls) > n),
+                        "the held button should drive again")
+        self.jog.command(0.0, 0.0, 0.0)
+        self.assertTrue(self.jog.holds_control())
+
+    def test_a_preemption_worded_otherwise_is_found_by_asking(self):
+        self.jog._pos.refusal = "平移失败: refused"
+        self.comm.refuse_acquire = True               # the holder will not yield
+        self.comm.holder = "this"
+        self.jog.command(LEAD, 0.0, 0.0)
+        self.assertTrue(_wait(lambda: not self.jog.holds_control()))
+        self.assertTrue(_wait(lambda: "held by this" in self.jog.status()),
+                        self.jog.status())
+        self.assertIn("NO CONTROL", self.jog.status())
+
+    def test_a_refusal_while_still_holding_control_keeps_it(self):
+        self.jog._pos.alarm = "平移失败: emergency stop"
+        self.jog.command(LEAD, 0.0, 0.0)
+        self.assertTrue(_wait(lambda: "emergency stop" in self.jog.status()),
+                        self.jog.status())
+        self.jog.command(0.0, 0.0, 0.0)
+        self.assertTrue(self.jog.holds_control())
+        self.assertEqual(self.comm.acquires, 1, "no re-acquire for a non-lock refusal")
+
+    def test_lock_disabled_never_touches_it(self):
+        jog = _jog(lock=False)
+        try:
+            ok, msg = jog.connect()
+            self.assertTrue(ok, msg)
+            self.assertEqual(jog._comm.acquires, 0)
+        finally:
+            comm = jog._comm
+            jog.shutdown()
+        self.assertEqual(comm.releases, 0)
 
 
 class TestConnectFailure(unittest.TestCase):
