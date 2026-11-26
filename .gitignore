@@ -20,3 +20,9 @@ setup.sh
 setup_r1.sh
 setup_wired.sh
 setup_wired_r1.sh
+setup_h1.sh
+
+# Generated: absolute mesh paths for one machine (isaac_bridge/make_abs_urdf.py)
+example/src/urdf/h1/h1_abs.urdf
+# Local backups of edited files
+*.bak-*
