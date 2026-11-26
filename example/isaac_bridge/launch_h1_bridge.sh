@@ -64,5 +64,5 @@ cleanup() {
 trap cleanup INT TERM EXIT
 
 echo "[launch] Both processes running. Ctrl-C to stop."
-echo "[launch] Topics: /h1/lowstate (pub), /h1/lowcmd (sub), /h1/base_cmd (sub)"
+echo "[launch] Topics: /lowstate (pub), /lowcmd (sub), /base_cmd (sub)"
 wait "${ISAAC_PID}"

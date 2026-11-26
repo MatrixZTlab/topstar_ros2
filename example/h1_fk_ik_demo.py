@@ -27,17 +27,31 @@ convention) down to `base_link`. IK accepts a `transform_base_link` target
 plus `use_base_link_frame=True` to solve directly against a base_link-frame
 goal instead of a body-frame one.
 
-Static transforms to arm mount links (from URDF joint origins)
---------------------------------------------------------------
-Right arm (Robot_Right_Hand_base_Joint):
-  origin  xyz=[-0.015, 0.5643,  0.1205]  rpy=[0, 0, 0]
-  → T_body_right: identity rotation, translation [-0.015, 0.5643,  0.1205]
+Static transforms to the arm IK models' base frame
+--------------------------------------------------
+These map Robot_Body_Rotation_Link → the frame the 7-DOF arm FK/IK is expressed
+in, i.e. little_top.urdf's base_link (equivalently IIWAIK's base — the two agree
+to 2 µm, which is just DH rounding).
 
-Left arm (Robot_Left_Hand_base_Joint):
-  origin  xyz=[-0.015, 0.5643, -0.1205]  rpy=[π, 0, π]
-  → rotation Rx(π)@Rz(π) = diag(-1, 1, -1); translation [-0.015, 0.5643, -0.1205]
+Right arm:  translation [-0.015, 0.5643,  0.265]   rpy=[0,  0, π/2]
+Left arm:   translation [-0.015, 0.5643, -0.265]   rpy=[-π, 0, π/2]
 
-At these mount points, little_top.urdf's base_link is placed.
+CORRECTED 2026-08-04, along with h1_ros2_node.py. These are NOT the
+Robot_*_Hand_base_Joint origins from Topstar.urdf (which are
+xyz=[-0.015, 0.5643, ±0.1205], rpy=[0,0,0] / [π,0,π]) — this file used to say
+"at these mount points, little_top.urdf's base_link is placed", and that claim
+was exactly the bug. base_link does not coincide with that joint's frame: it
+sits 0.1445 m short along z and is rotated -90° about z from the CAD arm frame,
+so the mount separation is 2*0.265 = 0.53 m, not 2*0.1205 = 0.241 m.
+
+The symptom was physically impossible: at a joint configuration that is exactly
+mirror-symmetric in hw convention (q_left = [-1,1,-1,1,-1,1,-1] * q_right), the
+old transforms put the left EE 1.30 m away from the mirror image of the right
+EE. Only the left arm was visibly wrong, because the old right-arm rotation was
+identity and so its error was a pure frame redefinition that cancelled in
+anything relative. See the comment block on these constants in h1_ros2_node.py
+for the derivation.
+
 little_top joints 1–7 map to H1 hw indices:
   right arm → [4, 5, 6, 7, 8, 9, 10]  (shoulder_base … wrist_roll)
   left  arm → [11,12,13,14,15,16,17]
@@ -67,17 +81,17 @@ except ImportError:
 
 # ── Static frame data (mirrors h1_ros2_node.py) ──────────────────────────────
 
-T_BODY_TO_RIGHT_ARM: np.ndarray = np.array([
-    [ 1.,  0.,  0., -0.015],
-    [ 0.,  1.,  0.,  0.5643],
-    [ 0.,  0.,  1.,  0.1205],
-    [ 0.,  0.,  0.,  1.],
+_T_BODY_TO_RIGHT_ARM: np.ndarray = np.array([
+    [0., -1.,  0., -0.015],
+    [1.,  0.,  0.,  0.5643],
+    [0.,  0.,  1.,  0.265],
+    [0.,  0.,  0.,  1.],
 ], dtype=np.float64)
 
-T_BODY_TO_LEFT_ARM: np.ndarray = np.array([
-    [-1.,  0.,  0., -0.015],
-    [ 0.,  1.,  0.,  0.5643],
-    [ 0.,  0., -1., -0.1205],
+_T_BODY_TO_LEFT_ARM: np.ndarray = np.array([
+    [ 0.,  1.,  0., -0.015],
+    [ 1.,  0.,  0.,  0.5643],
+    [ 0.,  0., -1., -0.265],
     [ 0.,  0.,  0.,  1.],
 ], dtype=np.float64)
 
@@ -127,12 +141,15 @@ def print_frame_summary() -> None:
     print("  Origin   : torso upper-body; child of TORSO_PITCH joint")
     print()
     print("Right arm mount (in base frame):")
-    print(f"  translation : [-0.015, 0.5643,  0.1205] m")
-    print(f"  rotation    : identity (rpy = [0, 0, 0])")
+    print("  translation : [-0.015, 0.5643,  0.265] m")
+    print("  rotation    : rpy = [0, 0, pi/2]")
     print()
     print("Left arm mount (in base frame):")
-    print(f"  translation : [-0.015, 0.5643, -0.1205] m")
-    print(f"  rotation    : Rx(π)·Rz(π) = diag(-1, 1, -1)  (rpy = [π, 0, π])")
+    print("  translation : [-0.015, 0.5643, -0.265] m")
+    print("  rotation    : rpy = [-pi, 0, pi/2]")
+    print()
+    print("  (corrected 2026-08-04; these are little_top base_link, NOT the")
+    print("   Robot_*_Hand_base_Joint origins -- see module docstring)")
     print()
     print("FK/IK joint ordering (7-DOF, H1 hw convention):")
     print(f"  right arm hw indices : {RIGHT_ARM_HW_IDX}")
@@ -157,27 +174,46 @@ def dry_run() -> None:
     print("── Dry-run: local IIWAIK (no ROS2) ──────────────────────────────")
     print()
 
+    # (arm, label, q7, run_ik)
+    #
+    # Zero config is FK-only, and deliberately so: it is the FULLY EXTENDED arm.
+    # little_top's link lengths sum to 0.300 + 0.2447 + 0.1468 = 0.6915 m and FK
+    # puts the EE at exactly |r| = 0.6915 m, so the +3 cm displacement used below
+    # lands at 0.6922 m — outside the workspace in *every* lateral direction.
+    # It is also singular: the joints that bend the arm act in a single plane.
+    #
+    # This case used to assert an IK round-trip and pass, but only by luck. The
+    # old right-arm mount rotation was identity, so the body +x displacement
+    # happened to land in the one plane where the solver could fake enough
+    # progress to squeak under tolerance; after the 2026-08-04 transform
+    # correction the same displacement maps 90 deg away and the error jumps to
+    # 24 mm. Nothing about the transforms is wrong -- the test case was.
+    # "shoulder raised" below restores the coverage with a reachable pose.
     tests = [
-        ("right", "zero config",
-         np.zeros(7),
-         None),
+        ("right", "zero config (fully extended - FK only)",
+         np.zeros(7), False),
         ("right", "bent elbow",
-         np.array([0.2, -0.5, 0.1, -0.8, 0.0, 0.3, 0.0]),
-         None),
+         np.array([0.2, -0.5, 0.1, -0.8, 0.0, 0.3, 0.0]), True),
         ("left", "bent elbow",
-         np.array([0.2, -0.5, 0.1, -0.8, 0.0, 0.3, 0.0]),
-         None),
+         np.array([0.2, -0.5, 0.1, -0.8, 0.0, 0.3, 0.0]), True),
+        ("right", "shoulder raised",
+         np.array([0.5, -0.9, 0.2, -1.1, 0.3, 0.4, -0.2]), True),
     ]
 
     all_ok = True
-    for arm, label, q7, _ in tests:
-        T_body_to_arm = T_BODY_TO_RIGHT_ARM if arm == 'right' else T_BODY_TO_LEFT_ARM
+    for arm, label, q7, run_ik in tests:
+        T_body_to_arm = _T_BODY_TO_RIGHT_ARM if arm == 'right' else _T_BODY_TO_LEFT_ARM
         T_ee_arm  = ik.forward_kinematics(q7)
         T_ee_body = T_body_to_arm @ T_ee_arm
         pos = T_ee_body[:3, 3]
         rpy = Rotation.from_matrix(T_ee_body[:3, :3]).as_euler('xyz', degrees=True)
         print(f"FK  [{arm:5s} | {label}]")
         print(f"    EE in body frame: pos={np.round(pos,4)}  rpy_deg={np.round(rpy,1)}")
+        if not run_ik:
+            print(f"    reach |r| = {np.linalg.norm(T_ee_arm[:3,3]):.4f} m "
+                  "(arm fully extended -- IK round-trip skipped, see comment)")
+            print()
+            continue
 
         # IK round-trip: target = FK result displaced slightly
         T_target_body = T_ee_body.copy()
@@ -200,7 +236,7 @@ def dry_run() -> None:
     torso_lift_hw, torso_pitch_hw = 0.2, 0.3
     T_base_to_body = t_base_to_body(torso_lift_hw, torso_pitch_hw)
     arm, q7 = "right", np.array([0.2, -0.5, 0.1, -0.8, 0.0, 0.3, 0.0])
-    T_body_to_arm = T_BODY_TO_RIGHT_ARM
+    T_body_to_arm = _T_BODY_TO_RIGHT_ARM
     T_ee_arm = ik.forward_kinematics(q7)
     T_ee_body = T_body_to_arm @ T_ee_arm
     T_ee_base = T_base_to_body @ T_ee_body
@@ -213,6 +249,26 @@ def dry_run() -> None:
     print(f"    EE in body frame     : pos={np.round(T_ee_body[:3,3],4)}")
     print(f"    EE in base_link frame: pos={np.round(T_ee_base[:3,3],4)}")
     print(f"    base_link->body round-trip err={pos_err*1e9:.3f} nm  {'OK' if ok else 'FAIL'}")
+    print()
+
+    # Mirror symmetry — the property the 2026-08-04 transform correction
+    # restored, and the one that needs no reference model to check. At a
+    # mirror-symmetric hw joint set the two hands must be mirror images about
+    # the body's sagittal plane (the mounts sit at body z = +-0.265, so that
+    # plane is z = 0). The old transforms failed this by 1.30 m.
+    mirror_hw = np.array([-1., 1., -1., 1., -1., 1., -1.])
+    worst = 0.0
+    for q_right in (np.array([0.2, -0.5, 0.1, -0.8, 0.0, 0.3, 0.0]),
+                    np.array([-0.4, -0.9, 0.6, -1.2, 0.3, -0.5, 0.2])):
+        right = (_T_BODY_TO_RIGHT_ARM @ ik.forward_kinematics(q_right))[:3, 3]
+        left = (_T_BODY_TO_LEFT_ARM @ ik.forward_kinematics(mirror_hw * q_right))[:3, 3]
+        worst = max(worst, float(np.linalg.norm(left - right * np.array([1., 1., -1.]))))
+    ok = worst < 1e-4
+    if not ok:
+        all_ok = False
+    print("Mirror symmetry [mirror-symmetric joints -> mirror-symmetric hands]")
+    print(f"    worst deviation from sagittal mirror = {worst*1000:.4f} mm  "
+          f"{'OK' if ok else 'FAIL (>0.1 mm) -- mount transforms are wrong'}")
     print()
 
     print("Dry-run result:", "PASS" if all_ok else "FAIL")
@@ -299,20 +355,23 @@ def live_test(method: str) -> bool:
     print("Services ready.")
     print()
 
-    # Test cases: (arm, label, q7_seed, torso_lift_hw, torso_pitch_hw)
+    # Test cases: (arm, label, q7_seed, torso_lift_hw, torso_pitch_hw, run_ik)
+    # Zero config is FK-only for the same reason as in dry_run(): the arm is
+    # fully extended at |r| = 0.6915 m, so the +3 cm IK target below is outside
+    # the workspace in every lateral direction, whatever solver is used.
     test_cases = [
-        ("right", "zero config",
-         np.zeros(7), 0.0, 0.0),
+        ("right", "zero config (fully extended - FK only)",
+         np.zeros(7), 0.0, 0.0, False),
         ("right", "bent arm",
-         np.array([0.2, -0.5, 0.1, -0.8, 0.0, 0.3, 0.0]), 0.0, 0.0),
+         np.array([0.2, -0.5, 0.1, -0.8, 0.0, 0.3, 0.0]), 0.0, 0.0, True),
         ("left",  "bent arm",
-         np.array([0.2, -0.5, 0.1, -0.8, 0.0, 0.3, 0.0]), 0.0, 0.0),
+         np.array([0.2, -0.5, 0.1, -0.8, 0.0, 0.3, 0.0]), 0.0, 0.0, True),
         ("right", "torso lifted+pitched",
-         np.array([0.2, -0.5, 0.1, -0.8, 0.0, 0.3, 0.0]), 0.2, 0.3),
+         np.array([0.2, -0.5, 0.1, -0.8, 0.0, 0.3, 0.0]), 0.2, 0.3, True),
     ]
 
     all_ok = True
-    for arm, label, q7, torso_lift, torso_pitch in test_cases:
+    for arm, label, q7, torso_lift, torso_pitch, run_ik in test_cases:
         print(f"{'─'*60}")
         print(f"Arm: {arm}   Config: {label}")
         print(f"  Input q7 (hw rad): {np.round(q7, 4)}")
@@ -336,6 +395,10 @@ def live_test(method: str) -> bool:
         print(f"  FK EE in base_link frame:")
         print(f"    pos (m)   : {np.round(pos_base, 4)}")
         print(f"    rpy (deg) : {np.round(rpy_base, 2)}")
+        if not run_ik:
+            print("  IK round-trip skipped (arm fully extended; see comment)")
+            print()
+            continue
 
         # ── IK round-trip in body frame: add 3 cm offset along body +x ──
         T_target = T_fk.copy()

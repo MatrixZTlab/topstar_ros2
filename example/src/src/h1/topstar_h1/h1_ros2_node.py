@@ -86,24 +86,54 @@ def _resolve_little_top_urdf() -> str:
 
 _LITTLE_TOP_URDF: str = _resolve_little_top_urdf()
 
-# Static transforms: Robot_Body_Rotation_Link → arm mount (Robot_*_Hand_base_Link).
-# Derived from Topstar.urdf joint origins; valid at any torso joint angle since
-# body_rot is the parent frame for both arm mounts.
+# Static transforms: Robot_Body_Rotation_Link → little_top.urdf's base_link.
+# Valid at any torso joint angle since body_rot is the parent frame for both
+# arm mounts.
 #
-# Right arm: xyz=[-0.015, 0.5643, 0.1205], rpy=[0,0,0]
+# CORRECTED 2026-08-04. These were previously the raw Robot_*_Hand_base_Joint
+# origins from Topstar.urdf (right xyz=[-0.015,0.5643,0.1205] rpy=[0,0,0]; left
+# xyz=[-0.015,0.5643,-0.1205] rpy=[pi,0,pi]). That was wrong, because what these
+# matrices actually have to map from is little_top.urdf's base_link, and
+# base_link does NOT coincide with that joint's frame: it sits 0.1445 m short
+# along z and is rotated -90 deg about z from the CAD arm frame.
+#
+# The symptom was a physical impossibility. At a joint configuration that is
+# exactly mirror-symmetric in hw convention (q_left = [-1,1,-1,1,-1,1,-1] *
+# q_right, e.g. the H1 palletizing carry pose), the old constants put the left
+# EE 1.30 m away from the mirror image of the right EE. It is not an input
+# convention problem: all 128 per-joint sign patterns for the left arm were
+# swept and the best still left 0.665 m. Only get_arm_fk / get_arm_ik consume
+# these, and only the left arm was visibly wrong -- the old right-arm rotation
+# was identity, so its error was a pure frame redefinition that cancelled in
+# anything relative.
+#
+# Derivation (not guessed): fit the constant V per arm with B = V @ A @ E over
+# 40 random poses, where A is little_top.urdf FK and B is h1_with_ee.urdf FK of
+# the same arm at the same hw joint angles, then take
+# V @ inv(T_body), residual 1.7e-9. Both arms independently imply the same
+# base_link correction to 1.3e-6, which is why the two matrices below differ
+# only in the way the mounts genuinely mirror.
+#
+# Cross-checks after the change: mirror-symmetric joints now give mirror-
+# symmetric hands to 4.2e-6 m, and little_top reproduces h1_with_ee's plate
+# separation exactly (0.6005 m at the palletizing carry pose, both models).
+#
+# NOTE the mount separation is 2*0.265 = 0.53 m, not the 2*0.1205 = 0.241 m of
+# the Hand_base_Joint origins; the difference is the base_link offset above.
+#
+# Right arm: rpy=[0, 0, pi/2], xyz=[-0.015, 0.5643, 0.265]
 _T_BODY_TO_RIGHT_ARM: np.ndarray = np.array([
-    [1.,  0.,  0., -0.015],
-    [0.,  1.,  0.,  0.5643],
-    [0.,  0.,  1.,  0.1205],
+    [0., -1.,  0., -0.015],
+    [1.,  0.,  0.,  0.5643],
+    [0.,  0.,  1.,  0.265],
     [0.,  0.,  0.,  1.],
 ], dtype=np.float64)
 
-# Left arm: xyz=[-0.015, 0.5643, -0.1205], rpy=[pi,0,pi]
-# Rotation Rx(pi)@Rz(pi) = [[-1,0,0],[0,1,0],[0,0,-1]]
+# Left arm: rpy=[-pi, 0, pi/2], xyz=[-0.015, 0.5643, -0.265]
 _T_BODY_TO_LEFT_ARM: np.ndarray = np.array([
-    [-1.,  0.,  0., -0.015],
-    [ 0.,  1.,  0.,  0.5643],
-    [ 0.,  0., -1., -0.1205],
+    [ 0.,  1.,  0., -0.015],
+    [ 1.,  0.,  0.,  0.5643],
+    [ 0.,  0., -1., -0.265],
     [ 0.,  0.,  0.,  1.],
 ], dtype=np.float64)
 

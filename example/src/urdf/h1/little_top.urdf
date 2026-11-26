@@ -202,7 +202,18 @@
     <child link="link6"/>
     <origin xyz="0 0 0.2447" rpy="-1.5708 0 0"/>
     <axis xyz="0 0 1"/>
-    <limit lower="-1.53588974" upper="0.43633231" effort="10" velocity="2.0"/>
+    <!-- Widened 2026-07-22 (was -1.53588974/0.43633231): h1_with_ee.urdf's
+         Robot_*_Hand_5_Joint (the same nominal wrist joint) declares
+         -2.35619449/2.35619449 for the real robot. IsaacLab-Arena's H1
+         palletizing scripted-place work needs this wrist joint to reach
+         ~1.05 rad to hold a box raised above stacked layer-0 boxes with a
+         level orientation; little_top.urdf's narrower range (used by
+         h1_quest_teleop.py's manual-teleop IK, placo model) was rejecting
+         that as an infeasible QP. Widened to match h1_with_ee.urdf on the
+         call that h1_with_ee.urdf's declared range is the real one. See
+         IsaacLab-Arena's PLACE_TRAJECTORY_PLAN.md ("Eighteenth issue") for
+         the full investigation. -->
+    <limit lower="-2.35619449" upper="2.35619449" effort="10" velocity="2.0"/>
   </joint>
 
   <!-- Joint 7 -->
