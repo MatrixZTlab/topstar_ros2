@@ -364,6 +364,66 @@ bash ~/topstar_ros2/sync_to_jqr.sh user@other-host
 
 脚本会排除构建产物，并在远端重新生成 `h1_abs.urdf`。
 
+### H1 v2（TEW020-900-DD-S）
+
+H1 v2 沿用 v1 的 18 槽位布局（躯干升降 + 俯仰、头部偏航 + 点头、两条 7 关节手臂），
+因此 `/lowcmd`、`/lowstate`、夹爪话题和 FK/IK 服务的格式不变。用一个开关选择机型：
+
+```bash
+export TOPSTAR_H1_VARIANT=v2      # v1（默认）| v2
+```
+
+或在 launch 文件上传 `variant:=v2`，它会为其进程设置该变量并覆盖已导出的值。未设置或为 `v1` 时，一切与之前相同。
+
+**尚未在 v2 实机上运行。** v2 每个槽位的方向、零点、xapi 控制器分配和增益都是**假设值**
+（hw == URDF，沿用 v1 的分配与增益），直到下述上电标定测量为止。
+
+型号开关影响的内容（`topstar_h1/h1_variant.py`，每个型号一张表：关节名、hw → 模型的方向与零点、限位、
+每个 xapi 控制器负责的 9 个槽位、默认 KP / KD）：
+
+| 部分 | v2 上 |
+|---|---|
+| `h1_ros2_node` FK / IK | 在完整 v2 URDF 上用 placo（`kinematics_v2.py`） |
+| `backend:=mujoco` | 由 `h1_v2.urdf` 生成的仅手臂替身：固定底座、无重力、无碰撞；`viewer:=true` 显示网格（`backends/mujoco.py`，网格由 `mesh_reduce.py` 简化，缓存在 `~/.cache/topstar_h1/meshes`） |
+| `backend:=xapi` | 除非 `TOPSTAR_H1_V2_CALIB` 指向实测标定 JSON，或为上电标定设置 `TOPSTAR_H1_V2_HARDWARE=1`，否则拒绝运行 |
+| `backend:=isaac` | 未移植：仍为 v1 模型 |
+| `h1_upper_body` / `mock_xapi` | v2 的限位与控制器分配；未实测前，读数超出假设限位时放宽限位，而不是把关节驱动回去 |
+| `h1_upper_body_jog` | v2 关节名；启动步长 0.01；标题显示 "v2 conventions ASSUMED"；保存的点位带型号标记（v2 上拒绝 v1 文件，反之亦然） |
+| `h1_display.launch.py` | 任一型号的 RViz + TF（默认 v2），数据来自静态姿态或 `/lowstate`（`h1_joint_state_bridge`） |
+
+```bash
+# 在 MuJoCo 替身上运行 v2，无界面或带查看器
+ros2 launch topstar_ros2_example h1_sim.launch.py variant:=v2
+ros2 launch topstar_ros2_example h1_sim.launch.py viewer:=true variant:=v2
+# v2 的点动面板与 RViz
+TOPSTAR_H1_VARIANT=v2 ros2 run topstar_ros2_example h1_upper_body_jog
+ros2 launch topstar_ros2_example h1_display.launch.py                    # v2，零位
+ros2 launch topstar_ros2_example h1_display.launch.py source:=lowstate   # 跟随 /lowstate
+ros2 launch topstar_ros2_example h1_display.launch.py variant:=v1
+# 测试（无需 ROS）
+cd example/src/src/h1/topstar_h1 && python3 -m unittest test_h1_variant test_kinematics_v2
+```
+
+`viewer:=true` 的模型由 `topstar_mujoco`（`simulate_python/topstar_mujoco.py`）构建，需要其 v2 改动：
+在 `TOPSTAR_H1_VARIANT=v2` 时调用 `build_v2_model(visual=True)`。
+
+**实机上电标定**（完整流程和标定模板见
+[docs/H1_UPPER_BODY_JOINT_MAPPING.md](docs/H1_UPPER_BODY_JOINT_MAPPING.md) 的
+"H1 v2 bring-up: measuring the joint conventions" 一节）：
+
+```bash
+TOPSTAR_H1_V2_HARDWARE=1 ros2 launch topstar_ros2_example h1_sim.launch.py backend:=xapi variant:=v2
+ros2 launch topstar_ros2_example h1_display.launch.py source:=lowstate
+TOPSTAR_H1_VARIANT=v2 ros2 run topstar_ros2_example h1_upper_body_jog
+```
+
+对照 RViz 检查零位；以 0.01 步长逐个槽位点动，确定每个控制器槽位驱动哪个关节，再确定方向；写出标定 JSON 并设置
+`TOPSTAR_H1_V2_CALIB`；用卷尺核对 FK。务必有人守在急停旁：控制器分配错误时，动的会是另一个关节。
+
+模型位于 `example/src/urdf/h1_v2/`：`h1_v2.urdf` 由厂商 SolidWorks 导出**生成**，重新导出后运行
+`python3 -I import_vendor_urdf.py <导出目录>`，不要手工编辑；`topstar_h1/joint_defs_v2.py` 定义槽位到 v2 关节名、
+限位与增益的映射。
+
 ### H1 Arm API
 
 沿用 `topstar_api` 的 request/response 封装：

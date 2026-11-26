@@ -175,3 +175,56 @@ This was added to prevent upper-body collapse during base motion testing.
 To enable upper-body control in simulation, remove these equality constraints and add  
 position actuators for the four joints above, then apply the sign corrections when  
 ingesting commands from the lerobot controller.
+
+## H1 v2 bring-up: measuring the joint conventions
+
+v2 (TEW020-900-DD-S) keeps v1's 18 slots, but nothing about its controller has been
+measured. `topstar_h1/h1_variant.py` ASSUMES, for `TOPSTAR_H1_VARIANT=v2`:
+
+| Assumed | Where it matters |
+|---|---|
+| hw sign == URDF sign on every slot (`hw_to_model` = +1) | FK/IK, RViz, the clip |
+| hw zero == URDF zero on every slot (`model_zero` = 0) | FK/IK, RViz, the clip |
+| v1's xapi split: robot0 (192.168.1.10) = right arm 1-7, torso pitch, torso lift; robot1 (192.168.1.9) = left arm 1-7, head yaw, head nod | which physical joint each command moves |
+| v1's KP / KD | the LowCmd gains |
+
+Try the panel first against the MuJoCo stand-in (`backend:=mujoco variant:=v2`, no viewer:
+arms only, fixed base, no gravity). Until a measured file replaces the assumptions, the
+xapi backend refuses v2
+(`h1_variant.require_hardware_ok`) unless `TOPSTAR_H1_V2_HARDWARE=1` is set for the
+bring-up itself. With the conventions unmeasured, the controller and the jog panel also
+widen a joint's range to where it reads rather than pull it onto an assumed limit, and the
+panel starts with a 0.01 jog step.
+
+### Procedure (one person on the e-stop, arms clear of everything)
+
+1. **Start, publishing off.** Terminal 1:
+   `TOPSTAR_H1_V2_HARDWARE=1 ros2 launch topstar_ros2_example h1_sim.launch.py backend:=xapi variant:=v2`
+   (the launch sets `TOPSTAR_H1_VARIANT` from `variant:=`; an exported value is overridden).
+   Terminal 2: `ros2 launch topstar_ros2_example h1_display.launch.py variant:=v2 source:=lowstate`.
+   Terminal 3: `TOPSTAR_H1_VARIANT=v2 ros2 run topstar_ros2_example h1_upper_body_jog`
+   (the title says "v2 conventions ASSUMED"). Do not enable publishing yet.
+2. **Zero.** With the robot at rest, compare RViz with the robot joint by joint. Note any
+   slot whose reading is clearly not where the URDF puts that pose (`model_zero`), and any
+   reading the panel had to widen a range for (printed as `[jog] ... range widened`).
+3. **Split.** Enable publishing. For one slot at a time, jog +0.01 rad (lift: +0.01 m)
+   and watch WHICH joint moves. Write down the physical joint for every slot of both
+   controllers. Stop at the first surprise: a wrong split moves another joint.
+4. **Sign.** For each slot, jog + and check RViz moves the same way as the robot. Opposite
+   means `hw_to_model` = -1 for that slot.
+5. **Write the file** and point the stack at it, dropping the bring-up override:
+
+   ```json
+   {"hw_to_model": [1, 1, 1, 1,  1, 1, 1, 1, 1, 1, 1,  1, 1, 1, 1, 1, 1, 1],
+    "model_zero":  [0, 0, 0, 0,  0, 0, 0, 0, 0, 0, 0,  0, 0, 0, 0, 0, 0, 0],
+    "robot0": [4, 5, 6, 7, 8, 9, 10, 1, 0],
+    "robot1": [11, 12, 13, 14, 15, 16, 17, 2, 3],
+    "measured": "2026-..-.. <who>, <how>"}
+   ```
+
+   `export TOPSTAR_H1_V2_CALIB=~/h1_v2_calib.json` (and unset `TOPSTAR_H1_V2_HARDWARE`).
+   The node then logs "joint conventions from <file>" and the clip uses the real limits.
+6. **FK check.** Put both plates at a few poses and compare `GetArmFK` with a tape
+   measurement of the plate positions from base_link; they should agree within a few mm.
+
+The gains stay v1's until someone tunes them on v2.

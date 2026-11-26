@@ -8,7 +8,7 @@ from typing import Sequence
 import mujoco
 import numpy as np
 
-from topstar_h1.joint_defs import H1_JOINT_LIMITS_MJ
+from topstar_h1 import h1_variant
 
 
 class MockInterpController:
@@ -26,8 +26,10 @@ class MockInterpController:
         frequency: int = 50,
         lock: threading.Lock | None = None,
         gripper_enabled: bool = False,
+        variant: h1_variant.H1Variant | None = None,
         **_kwargs,
     ) -> None:
+        self._variant = variant or h1_variant.get()
         self._mj_model = mj_model
         self._mj_data = mj_data
         self._lock = lock or threading.Lock()
@@ -44,7 +46,9 @@ class MockInterpController:
             )
         self._joint_names = list(joint_names)
         self._h1_indices = list(h1_indices)
-        self._joint_limits_mj = H1_JOINT_LIMITS_MJ[self._h1_indices].copy()
+        self._joint_limits_mj = self._variant.model_limits[self._h1_indices].copy()
+        self._scale = self._variant.hw_to_model[self._h1_indices].copy()
+        self._zero = self._variant.model_zero[self._h1_indices].copy()
 
         self._joint_ids: list[int] = []
         for name in self._joint_names:
@@ -180,23 +184,22 @@ class MockInterpController:
                 unit = value / 1000.0
             else:
                 unit = np.radians(value)
-            # Torso/head (h1_idx < 4): hardware and MuJoCo have opposite sign
-            # conventions.  Arm joints (h1_idx >= 4): same sign convention after
-            # the axis corrections applied in prepare_h1_model.py.
-            q_mj[index] = -unit if h1_idx < 4 else unit
+            # The variant's sign and zero (v1: torso/head flipped, the arms not, after the
+            # axis corrections applied in prepare_h1_model.py).
+            q_mj[index] = self._scale[index] * unit + self._zero[index]
         return q_mj
 
     def _mj_to_xapi(self, q_mj: np.ndarray) -> np.ndarray:
         q_xapi = np.zeros(9, dtype=np.float64)
         for index, h1_idx in enumerate(self._h1_indices):
-            value = -float(q_mj[index]) if h1_idx < 4 else float(q_mj[index])
+            value = self._scale[index] * (float(q_mj[index]) - self._zero[index])
             q_xapi[index] = value * 1000.0 if h1_idx == 0 else np.degrees(value)
         return q_xapi
 
     def _mj_to_xapi_velocity(self, qd_mj: np.ndarray) -> np.ndarray:
         qd_xapi = np.zeros(9, dtype=np.float64)
         for index, h1_idx in enumerate(self._h1_indices):
-            value = -float(qd_mj[index]) if h1_idx < 4 else float(qd_mj[index])
+            value = self._scale[index] * float(qd_mj[index])
             qd_xapi[index] = value * 1000.0 if h1_idx == 0 else np.degrees(value)
         return qd_xapi
 

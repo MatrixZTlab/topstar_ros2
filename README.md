@@ -28,9 +28,11 @@ topstar_ros2/
 │   │   │   └── vendor/topstar/
 │   │   │       ├── dls_ik.py       # IIWAIK — Damped Least Squares IK (7-DOF)
 │   │   │       └── topstar_kine.py # Analytic DH IK (6-DOF Topstar arm)
-│   │   └── urdf/h1/
-│   │       ├── Topstar.urdf        # Full H1 URDF
-│   │       └── little_top.urdf     # Single-arm URDF used by placo / IIWAIK
+│   │   └── urdf/
+│   │       ├── h1/
+│   │       │   ├── Topstar.urdf    # Full H1 URDF
+│   │       │   └── little_top.urdf # Single-arm URDF used by placo / IIWAIK
+│   │       └── h1_v2/              # H1 v2 URDF (generated) + meshes, importer
 │   ├── isaac_bridge/       # Isaac Sim ↔ ROS2 bridge scripts for H1
 │   ├── h1_fk_ik_demo.py   # FK / IK service demo and round-trip test
 │   ├── build_h1.sh         # Build H1 package only
@@ -232,6 +234,7 @@ ros2 run topstar_ros2_example h1_send_velocity
 | `h1_drive_example` | Drive + arm-wave demo node |
 | `h1_send_velocity` | Minimal base velocity sender utility |
 | `h1_upper_body_jog` | PySide6 GUI for manual upper-body joint jogging |
+| `h1_joint_state_bridge` | `/lowstate` (or a static pose) → `/joint_states` for RViz, v1 or v2 names |
 
 ### H1 ROS2 Topics
 
@@ -486,6 +489,79 @@ bash ~/topstar_ros2/sync_to_jqr.sh user@other-host    # custom target
 
 The sync script excludes build artifacts and regenerates `h1_abs.urdf` on the
 remote after each push.
+
+### H1 v2 (TEW020-900-DD-S)
+
+H1 v2 keeps v1's 18-slot layout (torso lift + pitch, head yaw + nod, two
+7-joint arms), so `/lowcmd`, `/lowstate`, the gripper topics and the FK/IK
+services keep their shape. One switch selects the robot:
+
+```bash
+export TOPSTAR_H1_VARIANT=v2      # v1 (default) | v2
+```
+
+or `variant:=v2` on the launch files, which sets it for their processes and
+overrides an exported value. Unset or `v1`, everything behaves as before.
+
+**Not run on a v2 robot yet.** v2's per-slot sign, zero, xapi controller split
+and gains are **ASSUMED** (hw == URDF, v1's split and gains) until the bring-up
+below measures them.
+
+What the variant switches (`topstar_h1/h1_variant.py`, one table per variant:
+joint names, hw → model sign and zero, limits, the 9 slots each xapi controller
+carries, default KP / KD):
+
+| Part | On v2 |
+|---|---|
+| `h1_ros2_node` FK / IK | placo on the full v2 URDF (`kinematics_v2.py`) |
+| `backend:=mujoco` | an arms-only stand-in built from `h1_v2.urdf`: fixed base, no gravity, no contacts; `viewer:=true` shows its meshes (`backends/mujoco.py`, meshes decimated by `mesh_reduce.py`, cached in `~/.cache/topstar_h1/meshes`) |
+| `backend:=xapi` | refused unless `TOPSTAR_H1_V2_CALIB` points at a measured calibration JSON, or `TOPSTAR_H1_V2_HARDWARE=1` for the bring-up itself |
+| `backend:=isaac` | not ported: still the v1 model |
+| `h1_upper_body` / `mock_xapi` | v2's limits and controller split; while unmeasured, a reading outside an assumed limit widens the limit instead of being driven onto it |
+| `h1_upper_body_jog` | v2 joint names; 0.01 step at start; title says "v2 conventions ASSUMED"; saved points carry their variant (a v1 file is refused on v2 and back) |
+| `h1_display.launch.py` | RViz + TF for either model (default v2), from a static pose or `/lowstate` (`h1_joint_state_bridge`) |
+
+```bash
+# v2 on the MuJoCo stand-in, headless or in the viewer
+ros2 launch topstar_ros2_example h1_sim.launch.py variant:=v2
+ros2 launch topstar_ros2_example h1_sim.launch.py viewer:=true variant:=v2
+# jog panel and RViz on v2
+TOPSTAR_H1_VARIANT=v2 ros2 run topstar_ros2_example h1_upper_body_jog
+ros2 launch topstar_ros2_example h1_display.launch.py                    # v2, zero pose
+ros2 launch topstar_ros2_example h1_display.launch.py source:=lowstate   # follow /lowstate
+ros2 launch topstar_ros2_example h1_display.launch.py variant:=v1
+# tests (no ROS needed)
+cd example/src/src/h1/topstar_h1 && python3 -m unittest test_h1_variant test_kinematics_v2
+```
+
+The `viewer:=true` model is built by `topstar_mujoco` (`simulate_python/topstar_mujoco.py`),
+which needs its v2 change to call `build_v2_model(visual=True)` when
+`TOPSTAR_H1_VARIANT=v2`.
+
+**Bring-up on the robot** (full procedure and the calibration template in
+[docs/H1_UPPER_BODY_JOINT_MAPPING.md](docs/H1_UPPER_BODY_JOINT_MAPPING.md),
+"H1 v2 bring-up: measuring the joint conventions"):
+
+```bash
+TOPSTAR_H1_V2_HARDWARE=1 ros2 launch topstar_ros2_example h1_sim.launch.py backend:=xapi variant:=v2
+ros2 launch topstar_ros2_example h1_display.launch.py source:=lowstate
+TOPSTAR_H1_VARIANT=v2 ros2 run topstar_ros2_example h1_upper_body_jog
+```
+
+Check the zero pose against RViz; jog one slot at a time in 0.01 steps to find
+which joint each controller slot moves, then its sign; write the calibration
+JSON and set `TOPSTAR_H1_V2_CALIB`; check FK against a tape measure. Keep
+someone on the e-stop: with a wrong controller split, a different joint moves
+from the one you jog.
+
+The model, `example/src/urdf/h1_v2/`:
+
+- `h1_v2.urdf` is **generated** from the vendor SolidWorks export; re-run
+  `python3 -I import_vendor_urdf.py <export dir>` after a re-export instead of
+  editing it. The importer fixes the joint-name typo
+  (`Robot_Left_Hand_2_Link` → `Robot_Left_Hand_2_Joint`), rewrites mesh paths
+  and adds `left_flange` / `right_flange` (flange face, +z out of the flange).
+- `topstar_h1/joint_defs_v2.py` maps slots to v2 joint names, limits and gains.
 
 ### H1 Arm API
 

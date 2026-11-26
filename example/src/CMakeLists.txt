@@ -72,6 +72,11 @@ install(PROGRAMS
   RENAME x5_monitor
   DESTINATION lib/${PROJECT_NAME}
 )
+install(PROGRAMS
+  src/h1/topstar_h1/h1_joint_state_bridge.py
+  RENAME h1_joint_state_bridge
+  DESTINATION lib/${PROJECT_NAME}
+)
 
 # Remove legacy H2 binaries that used to be installed by this package.
 # They can remain in install/ after the package split and cause ros2 run to

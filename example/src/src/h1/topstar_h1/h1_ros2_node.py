@@ -298,8 +298,28 @@ class H1Ros2Node(Node):
 
         # ── Kinematics backends (FK / IK) ─────────────────────────────────
         self._kine_lock = threading.Lock()
-        self._iiwaik = self._load_iiwaik()
-        self._placo_model, self._placo_solver, self._placo_task = self._init_placo()
+        # TOPSTAR_H1_VARIANT=v2 serves FK/IK from the v2 URDF (kinematics_v2);
+        # the 18-slot interfaces are identical, only the kinematics differ.
+        from topstar_h1 import h1_variant
+        self._variant = h1_variant.name_from_env()
+        self._kin_v2 = None
+        if self._variant == "v2":
+            from topstar_h1.kinematics_v2 import H1V2Kinematics
+            self._kin_v2 = H1V2Kinematics()
+            self._iiwaik = None
+            self._placo_model = self._placo_solver = self._placo_task = None
+            self.get_logger().info(f"H1 v2 kinematics ready ({self._kin_v2.urdf_path})")
+            v = h1_variant.get("v2")
+            if v.assumed:
+                self.get_logger().warn(
+                    "H1 v2: joint conventions ASSUMED, not measured: " + "; ".join(v.assumed)
+                    + ". The xapi backend refuses them unless TOPSTAR_H1_V2_HARDWARE=1 (bring-up)."
+                )
+            else:
+                self.get_logger().info(f"H1 v2: joint conventions from {v.calibration}")
+        else:
+            self._iiwaik = self._load_iiwaik()
+            self._placo_model, self._placo_solver, self._placo_task = self._init_placo()
 
         # ── FK / IK services ──────────────────────────────────────────────
         self._fk_srv = self.create_service(GetArmFK, 'get_arm_fk', self._on_get_arm_fk)
@@ -377,6 +397,8 @@ class H1Ros2Node(Node):
             resp.success = False
             resp.message = f"arm must be 'right' or 'left', got '{req.arm}'"
             return resp
+        if self._kin_v2 is not None:
+            return self._on_get_arm_fk_v2(req, resp)
         try:
             q7 = np.array(req.joint_angles, dtype=np.float64)
             T_body_to_arm = _T_BODY_TO_RIGHT_ARM if req.arm == 'right' else _T_BODY_TO_LEFT_ARM
@@ -415,6 +437,8 @@ class H1Ros2Node(Node):
             resp.success = False
             resp.message = f"method must be 'placo' or 'iiwa_ik', got '{req.method}'"
             return resp
+        if self._kin_v2 is not None:
+            return self._on_get_arm_ik_v2(req, resp)
         try:
             T_body_to_arm = _T_BODY_TO_RIGHT_ARM if req.arm == 'right' else _T_BODY_TO_LEFT_ARM
             if req.use_base_link_frame:
@@ -445,6 +469,47 @@ class H1Ros2Node(Node):
             resp.joint_angles = list(q7.astype(float))
             resp.error_norm = err
             resp.message = f"method={method}"
+        except Exception as exc:
+            resp.success = False
+            resp.message = str(exc)
+        return resp
+
+    # ── v2 FK / IK (TOPSTAR_H1_VARIANT=v2) ────────────────────────────────
+
+    def _on_get_arm_fk_v2(self, req: GetArmFK.Request, resp: GetArmFK.Response) -> GetArmFK.Response:
+        try:
+            with self._kine_lock:
+                T_body, T_base = self._kin_v2.fk(
+                    req.arm, np.array(req.joint_angles, dtype=np.float64),
+                    req.torso_lift, req.torso_pitch,
+                )
+            resp.success = True
+            resp.transform = list(T_body.flatten().astype(float))
+            resp.transform_base_link = list(T_base.flatten().astype(float))
+            resp.message = "variant=v2"
+        except Exception as exc:
+            resp.success = False
+            resp.message = str(exc)
+        return resp
+
+    def _on_get_arm_ik_v2(self, req: GetArmIK.Request, resp: GetArmIK.Response) -> GetArmIK.Response:
+        # v2 has one solver (placo on h1_v2.urdf); req.method is accepted but
+        # ignored. error_norm = position error + Frobenius rotation error.
+        try:
+            if req.use_base_link_frame:
+                T = np.array(req.transform_base_link, dtype=np.float64).reshape(4, 4)
+            else:
+                T = np.array(req.transform, dtype=np.float64).reshape(4, 4)
+            seed = np.array(req.seed_joints, dtype=np.float64) if req.use_seed else None
+            with self._kine_lock:
+                q7, err = self._kin_v2.ik(
+                    req.arm, T, seed=seed, torso_lift=req.torso_lift,
+                    torso_pitch=req.torso_pitch, base_frame=req.use_base_link_frame,
+                )
+            resp.success = True
+            resp.joint_angles = list(q7.astype(float))
+            resp.error_norm = err
+            resp.message = "method=placo variant=v2"
         except Exception as exc:
             resp.success = False
             resp.message = str(exc)

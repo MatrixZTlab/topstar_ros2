@@ -44,6 +44,7 @@ import json
 import time
 import threading
 import math
+import dataclasses
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -53,6 +54,7 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from topstar_hg.msg import LowCmd, LowState, GripperCmd, GripperState
 from topstar_api.msg import Request as ArmRequest
 
+from topstar_h1 import h1_variant
 from topstar_h1.joint_defs import H1JointIndex
 from topstar_h1.h1_drive_example import make_lowcmd
 
@@ -98,7 +100,7 @@ class JointSpec:
 #   HEAD_PITCH:  mj[-0.489, 0.559] → hw[-0.559, 0.489] rad
 # Arm joints: hw == mj (no sign flip) — limits from Robot_*_Hand_*_Joint ranges.
 # Note the left/right elbow asymmetry: R_Elbow[-1.7977, 0.4363], L_Elbow[-0.4363, 1.7977].
-JOINT_SPECS: list[JointSpec] = [
+_V1_JOINT_SPECS: list[JointSpec] = [
     JointSpec("Torso Lift",      H1JointIndex.TORSO_LIFT,          -0.0100,      0.4500, "m"),
     JointSpec("Torso Pitch",     H1JointIndex.TORSO_PITCH,          0.0000,      1.65806279, "rad"),
     JointSpec("Head Yaw",        H1JointIndex.HEAD_YAW,            -1.5708,      1.5708, "rad"),
@@ -120,6 +122,42 @@ JOINT_SPECS: list[JointSpec] = [
     JointSpec("L Wrist Pitch",   H1JointIndex.LEFT_WRIST_PITCH,    -1.53588974,  0.43633231, "rad"),
     JointSpec("L Wrist Roll",    H1JointIndex.LEFT_WRIST_ROLL,     -2.96705973,  2.96705973, "rad"),
 ]
+
+
+
+def joint_specs(variant: h1_variant.H1Variant) -> list[JointSpec]:
+    """v1: the table above, as it always was. v2: the variant's hw limits and labels
+    (`h1_variant`; its signs and zero ASSUMED until the bring-up measures them)."""
+    if variant.name == "v1":
+        return list(_V1_JOINT_SPECS)
+    lim = variant.hw_limits
+    return [JointSpec(variant.joint_labels[i], i, float(lim[i, 0]), float(lim[i, 1]),
+                      "m" if i == H1JointIndex.TORSO_LIFT else "rad") for i in range(18)]
+
+
+#: TOPSTAR_H1_VARIANT picks the table (default v1), the same switch the node reads.
+VARIANT = h1_variant.get()
+JOINT_SPECS: list[JointSpec] = joint_specs(VARIANT)
+#: The jog step to start from: small while v2's signs are not measured.
+DEFAULT_STEP = 0.05 if VARIANT.conventions_measured else 0.01
+
+
+def widened(spec: JointSpec, v: float) -> JointSpec:
+    """`spec` with its range stretched to take `v` in. For conventions not yet measured: a joint
+    that reads outside the assumed limits is left where it is, not pulled onto the limit."""
+    if spec.low <= v <= spec.high:
+        return spec
+    return dataclasses.replace(spec, low=min(spec.low, v), high=max(spec.high, v))
+
+
+def check_points_variant(data: dict, variant: str) -> None:
+    """A point list belongs to the variant it was saved on; v1's joint values mean nothing on v2.
+    Lists saved before the tag existed are v1's."""
+    saved = str(data.get("variant", "v1")).lower()
+    if saved != variant:
+        raise ValueError(f"these points were saved on H1 {saved}; this panel is H1 {variant} "
+                         f"(TOPSTAR_H1_VARIANT). Their joint values do not carry over.")
+
 
 @dataclass
 class JointPoint:
@@ -818,6 +856,15 @@ class JointRow(QWidget):
     def update_current(self, v: float) -> None:
         self._cur.setText(f"{v:+.3f}")
 
+    def widen_to(self, v: float) -> bool:
+        """Stretch the row's range to take `v` in (see `widened`). -> whether it had to."""
+        spec = widened(self._spec, v)
+        if spec is self._spec:
+            return False
+        self._spec = spec
+        self._spin.setRange(spec.low, spec.high)
+        return True
+
     def set_target(self, v: float) -> None:
         self._spin.setValue(max(self._spec.low, min(self._spec.high, v)))
 
@@ -1074,6 +1121,7 @@ class PointListPanel(QWidget):
             return
         data = {
             "version": 1,
+            "variant": VARIANT.name,
             "points": [
                 {"name": p.name, "values": p.values, "gripper_pos": p.gripper_pos}
                 for p in self._points
@@ -1094,6 +1142,7 @@ class PointListPanel(QWidget):
         try:
             with open(path) as f:
                 data = json.load(f)
+            check_points_variant(data, VARIANT.name)
             raw = data["points"]
             points = []
             for entry in raw:
@@ -1193,7 +1242,8 @@ class JogWindow(QMainWindow):
         self._active_base_dir: tuple[float, float, float] = (0.0, 0.0, 0.0)
         self._state_initialized = False
 
-        self.setWindowTitle("H1 Upper Body Joint Jog")
+        self.setWindowTitle(f"H1 {VARIANT.name} Upper Body Joint Jog"
+                            + ("" if VARIANT.conventions_measured else " -- v2 conventions ASSUMED"))
         self.setMinimumSize(860, 500)
 
         central = QWidget()
@@ -1251,7 +1301,7 @@ class JogWindow(QMainWindow):
         self._step_spin.setRange(0.001, 0.500)
         self._step_spin.setSingleStep(0.01)
         self._step_spin.setDecimals(3)
-        self._step_spin.setValue(0.05)
+        self._step_spin.setValue(DEFAULT_STEP)
         self._step_spin.setFixedWidth(80)
         lo.addWidget(self._step_spin)
 
@@ -1640,6 +1690,12 @@ class JogWindow(QMainWindow):
             self._bridge.set_targets(list(positions))
             for i, pos in enumerate(positions):
                 if self._rows[i] is not None:
+                    # Assumed limits (v2 before its bring-up): a joint reading outside them keeps
+                    # its place instead of being clamped onto the limit when publishing starts.
+                    if not VARIANT.conventions_measured and self._rows[i].widen_to(pos):
+                        print(f"[jog] {JOINT_SPECS[i].display_name} reads {pos:+.3f}, outside the "
+                              f"assumed {JOINT_SPECS[i].low:+.3f}..{JOINT_SPECS[i].high:+.3f}: range widened",
+                              file=sys.stderr)
                     self._rows[i].set_target(pos)
         for i, pos in enumerate(positions):
             if self._rows[i] is not None:

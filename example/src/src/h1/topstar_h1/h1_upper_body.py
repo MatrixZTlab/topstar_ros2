@@ -11,15 +11,8 @@ from typing import Any
 
 import numpy as np
 
-from topstar_h1.joint_defs import (
-    H1_JOINT_LIMITS_MJ,
-    H1_NUM_JOINTS,
-    H1_URDF_JOINT_NAMES,
-    ROBOT0_H1_INDICES,
-    ROBOT1_H1_INDICES,
-    hw_to_mj,
-    mj_to_hw,
-)
+from topstar_h1 import h1_variant
+from topstar_h1.joint_defs import H1_NUM_JOINTS
 
 
 _DEFAULT_CONFIG = {
@@ -80,9 +73,14 @@ class H1UpperBodyController:
         mj_data=None,
         lock: threading.Lock | None = None,
         frequency: int = 50,
+        variant: h1_variant.H1Variant | None = None,
     ) -> None:
         self._use_mock = use_mock
         self._dt = 1.0 / frequency
+        # Sign, limits and the xapi split per variant (TOPSTAR_H1_VARIANT, default v1).
+        self.variant = variant or h1_variant.get()
+        if not use_mock:
+            h1_variant.require_hardware_ok(self.variant)
 
         cfg = {}
         for key, value in _DEFAULT_CONFIG.items():
@@ -94,8 +92,9 @@ class H1UpperBodyController:
                 raise ValueError("mj_model and mj_data are required in mock mode")
             from topstar_h1.mock_xapi import MockInterpController
 
-            r0_joint_names = [H1_URDF_JOINT_NAMES[i] for i in ROBOT0_H1_INDICES]
-            r1_joint_names = [H1_URDF_JOINT_NAMES[i] for i in ROBOT1_H1_INDICES]
+            v = self.variant
+            r0_joint_names = [v.model_joint_names[i] for i in v.robot0]
+            r1_joint_names = [v.model_joint_names[i] for i in v.robot1]
             r0_init = (
                 np.array(cfg["robot0"]["init_joints"], dtype=np.float64)
                 if cfg["robot0"]["init_joints"] is not None
@@ -110,7 +109,8 @@ class H1UpperBodyController:
                 mj_model=mj_model,
                 mj_data=mj_data,
                 joint_names=r0_joint_names,
-                h1_indices=ROBOT0_H1_INDICES,
+                h1_indices=list(v.robot0),
+                variant=v,
                 joints_init=r0_init,
                 joints_init_duration=cfg["robot0"]["init_duration"],
                 frequency=frequency,
@@ -121,7 +121,8 @@ class H1UpperBodyController:
                 mj_model=mj_model,
                 mj_data=mj_data,
                 joint_names=r1_joint_names,
-                h1_indices=ROBOT1_H1_INDICES,
+                h1_indices=list(v.robot1),
+                variant=v,
                 joints_init=r1_init,
                 joints_init_duration=cfg["robot1"]["init_duration"],
                 frequency=frequency,
@@ -203,19 +204,12 @@ class H1UpperBodyController:
         q1_xapi = np.asarray(s1["ActualQ"][:9], dtype=np.float64)
 
         # xapi reports in hw convention: TORSO_LIFT in mm, all others in degrees.
-        # hw→mj: sign flip for h1_idx < 4 (TORSO_LIFT, TORSO_PITCH, HEAD_YAW, HEAD_PITCH).
-        joints_mj = np.zeros(H1_NUM_JOINTS, dtype=np.float64)
-        for xapi_idx, h1_idx in enumerate(ROBOT0_H1_INDICES):
-            v = q0_xapi[xapi_idx]
-            unit = v / 1000.0 if h1_idx == 0 else np.radians(v)
-            joints_mj[h1_idx] = -unit if h1_idx < 4 else unit
-        for xapi_idx, h1_idx in enumerate(ROBOT1_H1_INDICES):
-            v = q1_xapi[xapi_idx]
-            joints_mj[h1_idx] = -np.radians(v) if h1_idx < 4 else np.radians(v)
+        # hw -> model: the variant's per-slot sign (v1: flipped on slots 0-3).
+        joints_hw = self.variant.xapi_to_hw(q0_xapi, q1_xapi)
 
         return {
-            "joints_hw": mj_to_hw(joints_mj),
-            "joints_mj": joints_mj,
+            "joints_hw": joints_hw,
+            "joints_mj": self.variant.hw_to_model_q(joints_hw),
             "gripper": np.array([
                 s0.get("TargetGripper", 0.0),
                 s1.get("TargetGripper", 0.0),
@@ -255,24 +249,16 @@ class H1UpperBodyController:
         if target_time is None:
             target_time = time.monotonic() + self._dt
 
-        joints_mj = hw_to_mj(joints_hw)
-        joints_mj = np.clip(
-            joints_mj,
-            H1_JOINT_LIMITS_MJ[:, 0],
-            H1_JOINT_LIMITS_MJ[:, 1],
-        )
-
-        # mj→hw sign flip for h1_idx < 4, then convert to xapi units (mm / degrees).
-        pose0 = np.zeros(9, dtype=np.float64)
-        pose1 = np.zeros(9, dtype=np.float64)
-        for xapi_idx, h1_idx in enumerate(ROBOT0_H1_INDICES):
-            v = joints_mj[h1_idx]
-            hw = -v if h1_idx < 4 else v
-            pose0[xapi_idx] = hw * 1000.0 if h1_idx == 0 else np.degrees(hw)
-        for xapi_idx, h1_idx in enumerate(ROBOT1_H1_INDICES):
-            v = joints_mj[h1_idx]
-            hw = -v if h1_idx < 4 else v
-            pose1[xapi_idx] = np.degrees(hw)
+        # Clip to the variant's limits, then to xapi units (mm / degrees) per controller.
+        # On hardware with unmeasured conventions (v2 before its bring-up) the clip never pulls a joint
+        # toward a limit it already reads past: the range is widened to the measured position.
+        if not self.variant.conventions_measured and not self._use_mock:
+            lim = self.variant.hw_limits
+            q = self.get_state()["joints_hw"]
+            joints_hw = np.clip(joints_hw, np.minimum(lim[:, 0], q), np.maximum(lim[:, 1], q))
+        else:
+            joints_hw = self.variant.clip_hw(joints_hw)
+        pose0, pose1 = self.variant.hw_to_xapi(joints_hw)
 
         g0 = float(gripper_pos[0]) if gripper_pos is not None else 0.0
         g1 = float(gripper_pos[1]) if gripper_pos is not None else 0.0

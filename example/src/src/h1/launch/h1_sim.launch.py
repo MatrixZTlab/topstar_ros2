@@ -8,12 +8,21 @@ Usage:
   ros2 launch topstar_ros2_example h1_sim.launch.py sim_path:=/path/to/simulate_python
   ros2 launch topstar_ros2_example h1_sim.launch.py viewer:=true
   ros2 launch topstar_ros2_example h1_sim.launch.py config_file:=/path/to/robot_config.json
+  ros2 launch topstar_ros2_example h1_sim.launch.py variant:=v2   # H1 v2 (MuJoCo: arms-only stand-in)
+  ros2 launch topstar_ros2_example h1_sim.launch.py viewer:=true variant:=v2   # ... in the viewer
 
 Environment variables honoured by the node:
   TOPSTAR_ROBOT               — must be "h1" (set automatically here)
   TOPSTAR_SIM_PATH            — path to topstar_mujoco/simulate_python
   TOPSTAR_H1_BACKEND          — mujoco | isaac | xapi
   TOPSTAR_H1_ROBOT_CFG_FILE   — path to robot JSON config (set from config_file arg)
+  TOPSTAR_H1_VARIANT          — v1 | v2 (set from the variant arg): joint names, signs, limits
+                                and the xapi split (topstar_h1.h1_variant), the FK/IK URDF, and
+                                for backend:=mujoco the model (v2: an arms-only stand-in built
+                                from h1_v2.urdf, with its meshes under viewer:=true)
+  TOPSTAR_H1_V2_CALIB         — v2's measured joint conventions (JSON, see
+                                docs/H1_UPPER_BODY_JOINT_MAPPING.md); without it backend:=xapi
+                                refuses v2 unless TOPSTAR_H1_V2_HARDWARE=1 (the bring-up)
 """
 from __future__ import annotations
 
@@ -109,6 +118,11 @@ def generate_launch_description() -> LaunchDescription:
             description="Launch MuJoCo viewer window via topstar_mujoco.py",
         ),
         DeclareLaunchArgument(
+            "variant",
+            default_value="v1",
+            description="H1 variant: v1 or v2 (topstar_h1.h1_variant)",
+        ),
+        DeclareLaunchArgument(
             "config_file",
             default_value=config_file_default,
             description="Path to robot JSON config file (robot IPs, gripper settings, etc.)",
@@ -130,6 +144,7 @@ def generate_launch_description() -> LaunchDescription:
                 "TOPSTAR_SIM_PATH": LaunchConfiguration("sim_path"),
                 "TOPSTAR_H1_BACKEND": LaunchConfiguration("backend"),
                 "TOPSTAR_H1_ROBOT_CFG_FILE": LaunchConfiguration("config_file"),
+                "TOPSTAR_H1_VARIANT": LaunchConfiguration("variant"),
                 **_placo_env(),
             },
             condition=IfCondition(LaunchConfiguration("viewer")),
@@ -146,6 +161,7 @@ def generate_launch_description() -> LaunchDescription:
                 "TOPSTAR_SIM_PATH": LaunchConfiguration("sim_path"),
                 "TOPSTAR_H1_BACKEND": LaunchConfiguration("backend"),
                 "TOPSTAR_H1_ROBOT_CFG_FILE": LaunchConfiguration("config_file"),
+                "TOPSTAR_H1_VARIANT": LaunchConfiguration("variant"),
                 **_placo_env(),
             },
             parameters=[{

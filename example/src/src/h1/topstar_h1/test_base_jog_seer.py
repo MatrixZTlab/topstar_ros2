@@ -161,8 +161,19 @@ def _load_module():
     for name in ("rclpy", "rclpy.node", "rclpy.qos",
                  "topstar_hg", "topstar_hg.msg", "topstar_api", "topstar_api.msg",
                  "PySide6", "PySide6.QtWidgets", "PySide6.QtCore", "PySide6.QtGui",
-                 "topstar_h1", "topstar_h1.joint_defs", "topstar_h1.h1_drive_example"):
+                 "topstar_h1", "topstar_h1.h1_drive_example"):
         sys.modules.setdefault(name, _Module(name))
+    # The joint tables and h1_variant are plain numpy, and the panel builds its joint
+    # rows from them at import: load the real ones into the (stubbed) package.
+    pkg = sys.modules["topstar_h1"]
+    for sub in ("joint_defs", "joint_defs_v2", "h1_variant"):
+        full = f"topstar_h1.{sub}"
+        if full not in sys.modules:
+            s = importlib.util.spec_from_file_location(full, os.path.join(_HERE, f"{sub}.py"))
+            m = importlib.util.module_from_spec(s)
+            sys.modules[full] = m
+            s.loader.exec_module(m)
+        setattr(pkg, sub, sys.modules[full])
 
     # box_mover_* are what SeerBaseJog.connect() imports; shadowing them here
     # means the real ~/hrcb is never touched, powered chassis or not.
